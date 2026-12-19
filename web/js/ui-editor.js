@@ -302,11 +302,19 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
       const selected = c.coverUrl === formState.cover_url;
       return `
         <button type="button" class="candidate-card ${selected ? 'selected' : ''}" data-cand-idx="${idx}">
-          <img src="${escapeHtml(c.coverUrl)}" alt="${escapeHtml(c.title)}" loading="lazy" referrerpolicy="no-referrer" />
+          <img
+            src="${escapeHtml(c.coverUrl)}"
+            alt="${escapeHtml(c.title)}"
+            loading="lazy"
+            referrerpolicy="no-referrer"
+            data-fallback="${escapeHtml(c.fallbackCoverUrl || '')}"
+            data-cover-img="1"
+          />
           <span class="candidate-caption">${escapeHtml(c.title)}${c.year ? ` (${escapeHtml(c.year)})` : ''}</span>
         </button>
       `;
     }).join('');
+    bindCoverImageFallbacks(candidatesEl);
   }
 
   function selectCategory(catId) {

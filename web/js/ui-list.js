@@ -135,6 +135,8 @@ function renderPosterCard(item, mode) {
 function renderListRow(item, mode) {
   const cat = store.getCategoryById(item.category);
   const progText = formatProgress(item, cat);
+  const pct = getProgressPercent(item);
+  const isWide = cat.aspect === '16:9';
   const subParts = [
     `${cat.icon} ${cat.label}`,
     item.year,
@@ -143,16 +145,39 @@ function renderListRow(item, mode) {
     mode === 'consumed' && item.completed_at ? formatDateRu(item.completed_at) : ''
   ].filter(Boolean);
 
+  let rightActions = '';
+  if (item.status === 'in_progress') {
+    rightActions = `
+      <div class="list-actions-inline">
+        <button type="button" class="mini-btn primary" style="flex:none;padding:0 10px;" data-action="plus" data-id="${escapeHtml(item.id)}">+1</button>
+        <button type="button" class="mini-btn success" style="flex:none;padding:0 9px;" data-action="complete" data-id="${escapeHtml(item.id)}">✓</button>
+      </div>
+    `;
+  } else if (item.status === 'planned') {
+    rightActions = `
+      <div class="list-actions-inline">
+        <button type="button" class="mini-btn" style="flex:none;padding:0 9px;" data-action="start" data-id="${escapeHtml(item.id)}" title="Начать">▶</button>
+        <button type="button" class="mini-btn success" style="flex:none;padding:0 9px;" data-action="complete" data-id="${escapeHtml(item.id)}" title="Отметить потреблённым">✓</button>
+      </div>
+    `;
+  } else {
+    rightActions = `<span style="font-size:11px;color:var(--text-muted);">${escapeHtml(STATUS_LABELS[item.status] || '')}</span>`;
+  }
+
   return `
     <article class="list-row" data-open-id="${escapeHtml(item.id)}">
-      <div class="list-thumb">
+      <div class="list-thumb ${isWide ? 'wide' : ''}">
         ${renderCoverMarkup(item, cat)}
       </div>
       <div class="list-info">
         <div class="list-title-line">
           <span class="list-title">${escapeHtml(item.title)}</span>
+          ${item.status !== 'completed' && item.priority === 'high' ? `<span class="list-priority-dot" title="Высокий приоритет"></span>` : ''}
         </div>
         <div class="list-sub">${escapeHtml(subParts.join(' · '))}</div>
+        ${item.status === 'in_progress' && item.progress_total > 0 ? `
+          <div class="progress-track" style="max-width:200px;margin-top:2px;"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ` : ''}
         ${Array.isArray(item.tags) && item.tags.length > 0 ? `
           <div class="list-tags">
             ${item.tags.slice(0, 4).map((t) => `<span class="tag-pill" data-filter-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`).join('')}
@@ -160,12 +185,8 @@ function renderListRow(item, mode) {
         ` : ''}
       </div>
       <div class="list-right">
-        ${item.rating ? `<span class="rating-chip">★ ${item.rating}</span>` : ''}
-        ${item.status === 'in_progress'
-          ? `<button type="button" class="mini-btn primary" style="flex:none;padding:0 10px;" data-action="plus" data-id="${escapeHtml(item.id)}">+1</button>`
-          : (item.status === 'planned'
-            ? `<button type="button" class="mini-btn success" style="flex:none;padding:0 10px;" data-action="complete" data-id="${escapeHtml(item.id)}">✓</button>`
-            : `<span style="font-size:11px;color:var(--text-muted);">${escapeHtml(STATUS_LABELS[item.status] || '')}</span>`)}
+        ${item.rating ? `<span class="rating-chip">★ ${item.rating}/10</span>` : ''}
+        ${rightActions}
       </div>
     </article>
   `;
@@ -285,9 +306,6 @@ export function renderListView(container, mode, onGoSettings) {
           ${query ? `<button type="button" class="search-clear" data-role="clear-search">✕</button>` : ''}
         </div>
         ${isPlanned ? `<button type="button" class="icon-btn accent" data-role="btn-random" title="Случайный выбор">🎲</button>` : ''}
-        <button type="button" class="icon-btn" data-role="btn-view-mode" title="Переключить вид">
-          ${store.prefs.viewMode === 'grid' ? '☰' : '⊞'}
-        </button>
       </div>
 
       <div class="chips-row" data-role="cat-filter">
@@ -320,19 +338,25 @@ export function renderListView(container, mode, onGoSettings) {
           `}
         </div>
 
-        <select class="sort-select" data-role="sort-select" aria-label="Сортировка">
-          ${isPlanned ? `
-            <option value="priority" ${activeSort === 'priority' ? 'selected' : ''}>По приоритету</option>
-            <option value="added_desc" ${activeSort === 'added_desc' ? 'selected' : ''}>Сначала новые</option>
-            <option value="title_asc" ${activeSort === 'title_asc' ? 'selected' : ''}>По алфавиту</option>
-            <option value="year_desc" ${activeSort === 'year_desc' ? 'selected' : ''}>По году выхода</option>
-          ` : `
-            <option value="completed_desc" ${activeSort === 'completed_desc' ? 'selected' : ''}>Недавние</option>
-            <option value="rating_desc" ${activeSort === 'rating_desc' ? 'selected' : ''}>По оценке ↓</option>
-            <option value="title_asc" ${activeSort === 'title_asc' ? 'selected' : ''}>По алфавиту</option>
-            <option value="year_desc" ${activeSort === 'year_desc' ? 'selected' : ''}>По году выхода</option>
-          `}
-        </select>
+        <div class="subfilter-right">
+          <select class="sort-select" data-role="sort-select" aria-label="Сортировка">
+            ${isPlanned ? `
+              <option value="priority" ${activeSort === 'priority' ? 'selected' : ''}>По приоритету</option>
+              <option value="added_desc" ${activeSort === 'added_desc' ? 'selected' : ''}>Сначала новые</option>
+              <option value="title_asc" ${activeSort === 'title_asc' ? 'selected' : ''}>По алфавиту</option>
+              <option value="year_desc" ${activeSort === 'year_desc' ? 'selected' : ''}>По году выхода</option>
+            ` : `
+              <option value="completed_desc" ${activeSort === 'completed_desc' ? 'selected' : ''}>Недавние</option>
+              <option value="rating_desc" ${activeSort === 'rating_desc' ? 'selected' : ''}>По оценке ↓</option>
+              <option value="title_asc" ${activeSort === 'title_asc' ? 'selected' : ''}>По алфавиту</option>
+              <option value="year_desc" ${activeSort === 'year_desc' ? 'selected' : ''}>По году выхода</option>
+            `}
+          </select>
+          <div class="view-toggle" data-role="view-mode-switch" role="group" aria-label="Режим отображения">
+            <button type="button" class="view-toggle-btn ${store.prefs.viewMode === 'grid' ? 'active' : ''}" data-view-mode="grid" title="Отображение плиткой">⊞ Плитка</button>
+            <button type="button" class="view-toggle-btn ${store.prefs.viewMode === 'list' ? 'active' : ''}" data-view-mode="list" title="Отображение списком">☰ Список</button>
+          </div>
+        </div>
       </div>
 
       ${selectedTag ? `
@@ -377,11 +401,16 @@ export function renderListView(container, mode, onGoSettings) {
     clearTagBtn.addEventListener('click', () => store.setPref({ selectedTag: '' }));
   }
 
-  const viewBtn = container.querySelector('[data-role="btn-view-mode"]');
-  if (viewBtn) {
-    viewBtn.addEventListener('click', () => {
-      telegram.haptic('selection');
-      store.setPref({ viewMode: store.prefs.viewMode === 'grid' ? 'list' : 'grid' });
+  const viewSwitch = container.querySelector('[data-role="view-mode-switch"]');
+  if (viewSwitch) {
+    viewSwitch.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-view-mode]');
+      if (!btn) return;
+      const nextMode = btn.dataset.viewMode;
+      if (nextMode && nextMode !== store.prefs.viewMode) {
+        telegram.haptic('selection');
+        store.setPref({ viewMode: nextMode });
+      }
     });
   }
 

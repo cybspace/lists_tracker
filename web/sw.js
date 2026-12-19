@@ -1,4 +1,4 @@
-const CACHE_NAME = 'medialist-v1';
+const CACHE_NAME = 'medialist-v2';
 const NETWORK_TIMEOUT_MS = 2500;
 
 const PRECACHE_ASSETS = [

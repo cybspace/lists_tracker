@@ -1050,6 +1050,18 @@ function fetchAndArchiveCoverUrl_(url, itemId) {
     }
   });
 
+  if (resp.getResponseCode() === 404 && cleanUrl.indexOf('/library_600x900.jpg') !== -1) {
+    cleanUrl = cleanUrl.replace('/library_600x900.jpg', '/header.jpg');
+    resp = UrlFetchApp.fetch(cleanUrl, {
+      muteHttpExceptions: true,
+      followRedirects: true,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; MediaListBot/1.0)',
+        'Accept': 'image/webp,image/jpeg,image/png,image/*,*/*;q=0.8'
+      }
+    });
+  }
+
   if (resp.getResponseCode() < 200 || resp.getResponseCode() >= 300) {
     throw makeError_('COVER_FETCH_FAILED', 'HTTP ' + resp.getResponseCode());
   }
@@ -1170,7 +1182,7 @@ function handleSearchMedia_(data) {
   }
 
   var cache = CacheService.getScriptCache();
-  var cacheKey = 'ms_' + category + '_' + Utilities.base64EncodeWebSafe(
+  var cacheKey = 'ms2_' + category + '_' + Utilities.base64EncodeWebSafe(
     Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, query.toLowerCase())
   ).slice(0, 24);
 
@@ -1185,14 +1197,18 @@ function handleSearchMedia_(data) {
   var results = [];
 
   if (category === 'game') {
+    var gameQueries = expandGameQueries_(query);
     if (props.getProperty('RAWG_API_KEY')) {
-      results = results.concat(searchRawg_(query, props.getProperty('RAWG_API_KEY')));
+      results = results.concat(searchRawg_(gameQueries[0], props.getProperty('RAWG_API_KEY')));
+    }
+    for (var gq = 0; gq < gameQueries.length && results.length < 6; gq++) {
+      results = results.concat(searchSteam_(gameQueries[gq]));
     }
     if (results.length < 5) {
-      results = results.concat(searchSteam_(query));
+      results = results.concat(searchWikipedia_(gameQueries[0], 'ru'));
     }
-    if (results.length < 3) {
-      results = results.concat(searchWikipedia_(query, 'ru'));
+    if (results.length < 5) {
+      results = results.concat(searchWikipedia_(gameQueries[0], 'en'));
     }
   } else if (category === 'anime') {
     if (/[а-яё]/i.test(query)) {
@@ -1250,11 +1266,71 @@ function handleSearchMedia_(data) {
   }
 
   var deduped = dedupeSearchResults_(results).slice(0, 6);
-  try {
-    cache.put(cacheKey, JSON.stringify(deduped), SEARCH_CACHE_TTL_SEC);
-  } catch (e) {}
+  if (deduped.length > 0) {
+    try {
+      cache.put(cacheKey, JSON.stringify(deduped), SEARCH_CACHE_TTL_SEC);
+    } catch (e) {}
+  }
 
   return { results: deduped, cached: false };
+}
+
+function expandGameQueries_(query) {
+  var orig = String(query || '').trim();
+  var variants = [];
+  var seen = {};
+  function add(q) {
+    var clean = String(q || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    var key = clean.toLowerCase();
+    if (!seen[key]) {
+      seen[key] = true;
+      variants.push(clean);
+    }
+  }
+
+  var expanded = orig
+    .replace(/\bgta\b/ig, 'Grand Theft Auto')
+    .replace(/\brdr\b/ig, 'Red Dead Redemption')
+    .replace(/\btes\b/ig, 'The Elder Scrolls')
+    .replace(/\bnfs\b/ig, 'Need for Speed')
+    .replace(/\bcod\b/ig, 'Call of Duty')
+    .replace(/\bcs2\b/ig, 'Counter-Strike 2')
+    .replace(/\bcs:?go\b/ig, 'Counter-Strike')
+    .replace(/\bmk\b/ig, 'Mortal Kombat')
+    .replace(/\bre(\d)\b/ig, 'Resident Evil $1')
+    .replace(/\bff(\d+)\b/ig, 'Final Fantasy $1');
+
+  var arabicToRoman = { '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI' };
+  var romanToArabic = { 'ii': '2', 'iii': '3', 'iv': '4', 'v': '5', 'vi': '6' };
+
+  function swapNumeral(str) {
+    var mNum = str.match(/^(.*\s)([2-6])$/);
+    if (mNum && arabicToRoman[mNum[2]]) {
+      return mNum[1] + arabicToRoman[mNum[2]];
+    }
+    var mRom = str.match(/^(.*\s)(ii|iii|iv|v|vi)$/i);
+    if (mRom && romanToArabic[mRom[2].toLowerCase()]) {
+      return mRom[1] + romanToArabic[mRom[2].toLowerCase()];
+    }
+    return '';
+  }
+
+  // Prefer expanded full title + Roman numeral variant first when abbreviated
+  var swappedExpanded = swapNumeral(expanded);
+  if (expanded.toLowerCase() !== orig.toLowerCase()) {
+    if (swappedExpanded && /\s(II|III|IV|V|VI)$/.test(swappedExpanded)) {
+      add(swappedExpanded);
+    }
+    add(expanded);
+    if (swappedExpanded) add(swappedExpanded);
+    add(orig);
+  } else {
+    add(orig);
+    if (swappedExpanded) add(swappedExpanded);
+  }
+
+  return variants.slice(0, 3);
 }
 
 function dedupeSearchResults_(list) {
@@ -1288,10 +1364,10 @@ function fetchJsonSafe_(url, options) {
   }
 }
 
-// --- Provider: Steam Store Search (Free, no key) ---
+// --- Provider: Steam Store Search (Free, no key; cc=US avoids regional publisher hides) ---
 function searchSteam_(query) {
   var url = 'https://store.steampowered.com/api/storesearch/?term=' +
-    encodeURIComponent(query) + '&l=russian&cc=RU';
+    encodeURIComponent(query) + '&l=russian&cc=US';
   var json = fetchJsonSafe_(url);
   if (!json || !Array.isArray(json.items)) return [];
   var out = [];
@@ -1304,7 +1380,7 @@ function searchSteam_(query) {
       year: '',
       creator: 'Steam',
       coverUrl: 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/' + it.id + '/library_600x900.jpg',
-      fallbackCoverUrl: String(it.tiny_image || ''),
+      fallbackCoverUrl: 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/' + it.id + '/header.jpg',
       sourceUrl: 'https://store.steampowered.com/app/' + it.id + '/',
       totalUnits: 0,
       provider: 'Steam'
@@ -1491,34 +1567,43 @@ function searchTvMaze_(query) {
   return out;
 }
 
-// --- Provider: Wikipedia PageImages (Free, no key, universal RU/EN fallback) ---
+// --- Provider: Wikipedia PageImages (Free, no key, pilicense=any unlocks fair-use covers/posters) ---
 function searchWikipedia_(query, lang) {
   var host = lang === 'en' ? 'en.wikipedia.org' : 'ru.wikipedia.org';
   var url = 'https://' + host + '/w/api.php?action=query&generator=search&gsrsearch=' +
     encodeURIComponent(query) +
-    '&gsrlimit=6&prop=pageimages|info&inprop=url&pithumbsize=500&format=json&origin=*';
-  var json = fetchJsonSafe_(url);
+    '&gsrlimit=8&prop=pageimages|info&inprop=url&pilicense=any&pithumbsize=500&format=json&origin=*';
+  var json = fetchJsonSafe_(url, {
+    headers: { 'User-Agent': 'MediaListApp/1.0 (https://github.com/cybspace/lists_tracker)' }
+  });
   var pages = json && json.query && json.query.pages;
   if (!pages) return [];
   var list = Object.keys(pages).map(function(k) { return pages[k]; });
   list.sort(function(a, b) { return (a.index || 99) - (b.index || 99); });
 
-  var out = [];
+  var raster = [];
+  var fallbackSvg = [];
   for (var i = 0; i < list.length; i++) {
     var p = list[i];
     if (!p || !p.thumbnail || !p.thumbnail.source) continue;
-    out.push({
+    var src = String(p.thumbnail.source);
+    var entry = {
       title: String(p.title || ''),
       originalTitle: '',
       year: '',
       creator: 'Wikipedia',
-      coverUrl: String(p.thumbnail.source),
+      coverUrl: src,
       sourceUrl: String(p.fullurl || ''),
       totalUnits: 0,
       provider: 'Wikipedia'
-    });
+    };
+    if (/\.svg(\.png)?$/i.test(src)) {
+      fallbackSvg.push(entry);
+    } else {
+      raster.push(entry);
+    }
   }
-  return out;
+  return raster.concat(fallbackSvg);
 }
 
 // --- Optional Keyed Providers (activated only if key exists in Script Properties) ---
