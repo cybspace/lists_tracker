@@ -73,13 +73,16 @@ var ITEM_TEXT_COL_INDEXES = {
 var CATEGORY_HEADERS = ['id', 'label', 'icon', 'color', 'unit', 'aspect', 'builtin', 'sort_order'];
 
 var DEFAULT_CATEGORIES = [
-  { id: 'movie',  label: 'Фильмы',   icon: '🎬', color: '#e5484d', unit: 'min',     aspect: '2:3',  builtin: true, sort_order: 1 },
-  { id: 'series', label: 'Сериалы',  icon: '📺', color: '#8e4ec6', unit: 'ep',      aspect: '2:3',  builtin: true, sort_order: 2 },
-  { id: 'anime',  label: 'Аниме',    icon: '⛩️', color: '#e93d82', unit: 'ep',      aspect: '2:3',  builtin: true, sort_order: 3 },
-  { id: 'book',   label: 'Книги',    icon: '📚', color: '#f5a623', unit: 'page',    aspect: '2:3',  builtin: true, sort_order: 4 },
-  { id: 'game',   label: 'Игры',     icon: '🎮', color: '#30a46c', unit: 'hour',    aspect: '2:3',  builtin: true, sort_order: 5 },
-  { id: 'video',  label: 'Видео',    icon: '▶️', color: '#3b82f6', unit: 'min',     aspect: '16:9', builtin: true, sort_order: 6 },
-  { id: 'other',  label: 'Другое',   icon: '✨', color: '#14b8a6', unit: 'percent', aspect: '2:3',  builtin: true, sort_order: 7 }
+  { id: 'book',    label: 'Книга',   icon: '📖', color: '#f59e0b', unit: 'page', aspect: '2:3', builtin: true, sort_order: 1 },
+  { id: 'manga',   label: 'Манга',   icon: '🎌', color: '#ec4899', unit: 'page', aspect: '2:3', builtin: true, sort_order: 2 },
+  { id: 'comics',  label: 'Комикс',  icon: '💬', color: '#f97316', unit: 'page', aspect: '2:3', builtin: true, sort_order: 3 },
+  { id: 'article', label: 'Статья',  icon: '📄', color: '#06b6d4', unit: 'min',  aspect: '2:3', builtin: true, sort_order: 4 },
+  { id: 'game',    label: 'Игра',    icon: '🎮', color: '#22c55e', unit: 'hour', aspect: '2:3', builtin: true, sort_order: 5 },
+  { id: 'movie',   label: 'Фильм',   icon: '🎬', color: '#ef4444', unit: 'min',  aspect: '2:3', builtin: true, sort_order: 6 },
+  { id: 'series',  label: 'Сериал',  icon: '📺', color: '#8b5cf6', unit: 'ep',   aspect: '2:3', builtin: true, sort_order: 7 },
+  { id: 'anime',   label: 'Аниме',   icon: '⛩️', color: '#e93d82', unit: 'ep',   aspect: '2:3', builtin: true, sort_order: 8 },
+  { id: 'show',    label: 'Шоу',     icon: '🎙️', color: '#3b82f6', unit: 'ep',   aspect: '2:3', builtin: true, sort_order: 9 },
+  { id: 'other',   label: 'Другое',  icon: '✨', color: '#14b8a6', unit: 'min',  aspect: '2:3', builtin: true, sort_order: 10 }
 ];
 
 var VALID_STATUSES = {
@@ -989,7 +992,7 @@ function getOrCreateCoversFolder_() {
 }
 
 function buildDriveCoverUrl_(fileId) {
-  return 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(fileId) + '&sz=w600';
+  return 'https://lh3.googleusercontent.com/d/' + encodeURIComponent(fileId) + '=w400';
 }
 
 function isDriveCoverUrl_(url) {
@@ -1182,7 +1185,7 @@ function handleSearchMedia_(data) {
   }
 
   var cache = CacheService.getScriptCache();
-  var cacheKey = 'ms2_' + category + '_' + Utilities.base64EncodeWebSafe(
+  var cacheKey = 'ms3_' + category + '_' + Utilities.base64EncodeWebSafe(
     Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, query.toLowerCase())
   ).slice(0, 24);
 
@@ -1201,26 +1204,60 @@ function handleSearchMedia_(data) {
     if (props.getProperty('RAWG_API_KEY')) {
       results = results.concat(searchRawg_(gameQueries[0], props.getProperty('RAWG_API_KEY')));
     }
-    for (var gq = 0; gq < gameQueries.length && results.length < 6; gq++) {
-      results = results.concat(searchSteam_(gameQueries[gq]));
+    var steamCount = 0;
+    for (var gq = 0; gq < Math.min(gameQueries.length, 2) && steamCount < 6; gq++) {
+      var steamBatch = searchSteam_(gameQueries[gq]);
+      results = results.concat(steamBatch);
+      steamCount += steamBatch.length;
     }
-    if (results.length < 5) {
-      results = results.concat(searchWikipedia_(gameQueries[0], 'ru'));
+    var lutrisCount = 0;
+    for (var lq = 0; lq < Math.min(gameQueries.length, 2) && lutrisCount < 4; lq++) {
+      var lutrisBatch = searchLutris_(gameQueries[lq]);
+      results = results.concat(lutrisBatch);
+      lutrisCount += lutrisBatch.length;
     }
-    if (results.length < 5) {
-      results = results.concat(searchWikipedia_(gameQueries[0], 'en'));
+    results = dedupeSearchResults_(results);
+    var bestGameScore = getBestGameScore_(results, gameQueries);
+    if (results.length < 4 || bestGameScore < 70) {
+      var wikiRu = searchWikipedia_(gameQueries[0], 'ru');
+      if (wikiRu.length === 0 && gameQueries.length > 1) {
+        wikiRu = searchWikipedia_(gameQueries[1], 'ru');
+      }
+      results = results.concat(wikiRu);
+      results = dedupeSearchResults_(results);
     }
+    if (results.length < 4) {
+      var wikiEn = searchWikipedia_(gameQueries[0], 'en');
+      if (wikiEn.length === 0 && gameQueries.length > 1) {
+        wikiEn = searchWikipedia_(gameQueries[1], 'en');
+      }
+      results = results.concat(wikiEn);
+    }
+    results = rankGameResults_(dedupeSearchResults_(results), gameQueries);
   } else if (category === 'anime') {
     if (/[а-яё]/i.test(query)) {
-      results = results.concat(searchShikimori_(query));
+      results = results.concat(searchShikimori_(query, 'animes'));
     }
     if (results.length < 5) {
-      results = results.concat(searchAniList_(query));
+      results = results.concat(searchAniList_(query, 'ANIME'));
     }
     if (results.length < 3) {
-      results = results.concat(searchJikan_(query));
+      results = results.concat(searchJikan_(query, 'anime'));
     }
-  } else if (category === 'book') {
+  } else if (category === 'manga') {
+    if (/[а-яё]/i.test(query)) {
+      results = results.concat(searchShikimori_(query, 'mangas'));
+    }
+    if (results.length < 5) {
+      results = results.concat(searchAniList_(query, 'MANGA'));
+    }
+    if (results.length < 3) {
+      results = results.concat(searchJikan_(query, 'manga'));
+    }
+    if (results.length < 2) {
+      results = results.concat(searchGoogleBooks_(query));
+    }
+  } else if (category === 'book' || category === 'comics') {
     results = results.concat(searchGoogleBooks_(query));
     if (results.length < 4) {
       results = results.concat(searchOpenLibrary_(query));
@@ -1241,7 +1278,7 @@ function handleSearchMedia_(data) {
     if (results.length < 3) {
       results = results.concat(searchWikipedia_(query, 'ru'));
     }
-  } else if (category === 'series') {
+  } else if (category === 'series' || category === 'show') {
     if (props.getProperty('TMDB_API_KEY')) {
       results = results.concat(searchTmdb_(query, 'tv', props.getProperty('TMDB_API_KEY')));
     }
@@ -1255,9 +1292,9 @@ function handleSearchMedia_(data) {
       results = results.concat(searchWikipedia_(query, 'ru'));
     }
   } else {
-    // video, other, custom categories
+    // article, video, other
     results = results.concat(searchWikipedia_(query, 'ru'));
-    if (results.length < 4) {
+    if (results.length < 4 && category !== 'article') {
       results = results.concat(searchItunes_(query, 'all'));
     }
     if (results.length < 4 && !/[а-яё]/i.test(query)) {
@@ -1265,7 +1302,7 @@ function handleSearchMedia_(data) {
     }
   }
 
-  var deduped = dedupeSearchResults_(results).slice(0, 6);
+  var deduped = stripInternalFields_(dedupeSearchResults_(results).slice(0, 6));
   if (deduped.length > 0) {
     try {
       cache.put(cacheKey, JSON.stringify(deduped), SEARCH_CACHE_TTL_SEC);
@@ -1273,6 +1310,27 @@ function handleSearchMedia_(data) {
   }
 
   return { results: deduped, cached: false };
+}
+
+function stripInternalFields_(list) {
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var src = list[i];
+    if (!src) continue;
+    var clean = {};
+    for (var k in src) {
+      if (Object.prototype.hasOwnProperty.call(src, k) && k.charAt(0) !== '_') {
+        clean[k] = src[k];
+      }
+    }
+    out.push(clean);
+  }
+  return out;
+}
+
+function replaceTerm_(str, pattern, replacement) {
+  var re = new RegExp('(^|[\\s,:;!?()\\-])(?:' + pattern + ')(?=$|[\\s,:;!?()\\-])', 'ig');
+  return String(str || '').replace(re, '$1' + replacement);
 }
 
 function expandGameQueries_(query) {
@@ -1299,7 +1357,24 @@ function expandGameQueries_(query) {
     .replace(/\bcs:?go\b/ig, 'Counter-Strike')
     .replace(/\bmk\b/ig, 'Mortal Kombat')
     .replace(/\bre(\d)\b/ig, 'Resident Evil $1')
-    .replace(/\bff(\d+)\b/ig, 'Final Fantasy $1');
+    .replace(/\bff(\d+)\b/ig, 'Final Fantasy $1')
+    .replace(/\bwow\b/ig, 'World of Warcraft')
+    .replace(/\bwc\s*([1-3])\b/ig, 'Warcraft $1')
+    .replace(/\bsc\s*([1-2])\b/ig, 'StarCraft $1')
+    .replace(/\bhots\b/ig, 'Heroes of the Storm')
+    .replace(/\bow\s*2\b/ig, 'Overwatch 2')
+    .replace(/\bow\b/ig, 'Overwatch')
+    .replace(/\bhs\b/ig, 'Hearthstone')
+    .replace(/\bd([2-4])\b/ig, 'Diablo $1');
+
+  // Common Cyrillic transliterations for non-Steam / Blizzard franchises
+  expanded = replaceTerm_(expanded, 'ворлд\\s+оф\\s+варкрафт|вов', 'World of Warcraft');
+  expanded = replaceTerm_(expanded, 'варкрафт', 'Warcraft');
+  expanded = replaceTerm_(expanded, 'старкрафт', 'StarCraft');
+  expanded = replaceTerm_(expanded, 'д(?:ья|иа)бло', 'Diablo');
+  expanded = replaceTerm_(expanded, 'овервотч', 'Overwatch');
+  expanded = replaceTerm_(expanded, 'хартстоун|херстоун', 'Hearthstone');
+  expanded = replaceTerm_(expanded, 'герои\\s+шторма|хотс', 'Heroes of the Storm');
 
   var arabicToRoman = { '2': 'II', '3': 'III', '4': 'IV', '5': 'V', '6': 'VI' };
   var romanToArabic = { 'ii': '2', 'iii': '3', 'iv': '4', 'v': '5', 'vi': '6' };
@@ -1316,7 +1391,7 @@ function expandGameQueries_(query) {
     return '';
   }
 
-  // Prefer expanded full title + Roman numeral variant first when abbreviated
+  // Prefer expanded full title + Roman numeral variant first when abbreviated/transliterated
   var swappedExpanded = swapNumeral(expanded);
   if (expanded.toLowerCase() !== orig.toLowerCase()) {
     if (swappedExpanded && /\s(II|III|IV|V|VI)$/.test(swappedExpanded)) {
@@ -1324,13 +1399,116 @@ function expandGameQueries_(query) {
     }
     add(expanded);
     if (swappedExpanded) add(swappedExpanded);
-    add(orig);
   } else {
     add(orig);
     if (swappedExpanded) add(swappedExpanded);
   }
 
   return variants.slice(0, 3);
+}
+
+function normalizeSearchText_(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[®™©]/g, '')
+    .replace(/[:\-–—_.,!?'"+/()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scoreTitleAgainstQuery_(title, query) {
+  var nt = normalizeSearchText_(title);
+  var nq = normalizeSearchText_(query);
+  if (!nt || !nq) return 0;
+
+  var score = 0;
+  if (nt === nq) {
+    score = 100;
+  } else if (nt.indexOf(nq + ' ') === 0) {
+    score = 78;
+  } else if ((' ' + nt + ' ').indexOf(' ' + nq + ' ') !== -1) {
+    score = 48;
+  } else {
+    var qWords = nq.split(' ');
+    var matched = 0;
+    for (var i = 0; i < qWords.length; i++) {
+      if (!qWords[i]) continue;
+      if ((' ' + nt + ' ').indexOf(' ' + qWords[i] + ' ') !== -1) {
+        matched++;
+      }
+    }
+    if (matched === qWords.length) {
+      score = 34;
+    } else if (matched > 0) {
+      score = Math.round((matched / qWords.length) * 24);
+    }
+  }
+
+  // Mild tie-breaker favoring tighter title matches
+  var extraLen = Math.max(0, nt.length - nq.length);
+  score += Math.max(0, 10 - Math.floor(extraLen / 5));
+
+  // Penalize DLC, packs, soundtracks, mods, companion tools
+  if (/\b(soundtrack|саундтрек|ost|pack|набор|bundle|pass|пропуск|dlc|demo|beta|tracker|manager|fantasy grounds|character|персонаж|список|киберспорт|порнограф|esports|tournaments?)\b/i.test(nt)) {
+    score -= 36;
+  } else if (/\b(edition|издание|deluxe|ultimate|collector|spoils of war|battle chest|anthology)\b/i.test(nt)) {
+    score -= 8;
+  }
+
+  return score;
+}
+
+function scoreGameResult_(item, queries) {
+  if (!item || !item.title) return -100;
+  var best = -100;
+  for (var i = 0; i < queries.length; i++) {
+    var sc = scoreTitleAgainstQuery_(item.title, queries[i]) - (i * 2);
+    if (sc > best) best = sc;
+  }
+
+  // Provider tie-breaker when title match quality is similar
+  if (item.provider === 'RAWG') best += 8;
+  else if (item.provider === 'Steam') best += 6;
+  else if (item.provider === 'Lutris') best += (item._bannerOnly ? -4 : 5);
+
+  if (item._isSvg) best -= 12;
+  return best;
+}
+
+function getBestGameScore_(list, queries) {
+  var best = -100;
+  for (var i = 0; i < list.length; i++) {
+    var sc = scoreGameResult_(list[i], queries);
+    if (sc > best) best = sc;
+  }
+  return best;
+}
+
+function rankGameResults_(list, queries) {
+  var scored = [];
+  for (var i = 0; i < list.length; i++) {
+    scored.push({
+      item: list[i],
+      score: scoreGameResult_(list[i], queries),
+      idx: i
+    });
+  }
+  scored.sort(function(a, b) {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.idx - b.idx;
+  });
+  var out = [];
+  for (var j = 0; j < scored.length; j++) {
+    var clean = {};
+    var src = scored[j].item;
+    for (var k in src) {
+      if (Object.prototype.hasOwnProperty.call(src, k) && k.charAt(0) !== '_') {
+        clean[k] = src[k];
+      }
+    }
+    out.push(clean);
+  }
+  return out;
 }
 
 function dedupeSearchResults_(list) {
@@ -1389,9 +1567,64 @@ function searchSteam_(query) {
   return out;
 }
 
-// --- Provider: Shikimori (Free, no key, great RU anime search) ---
-function searchShikimori_(query) {
-  var url = 'https://shikimori.one/api/animes?search=' + encodeURIComponent(query) + '&limit=5';
+// --- Provider: Lutris / IGDB Covers (Free, no key; covers Battle.net/Blizzard, GOG, Epic, console) ---
+function searchLutris_(query) {
+  var url = 'https://lutris.net/api/games?search=' + encodeURIComponent(query);
+  var json = fetchJsonSafe_(url);
+  if (!json || !Array.isArray(json.results)) return [];
+
+  var byTitle = {};
+  for (var i = 0; i < json.results.length; i++) {
+    var g = json.results[i];
+    if (!g || !g.name) continue;
+    var cover = g.coverart || g.banner_url || '';
+    if (!cover) continue;
+    var isBannerOnly = !g.coverart;
+    var titleKey = normalizeSearchText_(g.name);
+    if (!titleKey) continue;
+
+    var candidate = {
+      title: String(g.name),
+      originalTitle: '',
+      year: g.year ? String(g.year) : '',
+      creator: '',
+      coverUrl: String(cover),
+      fallbackCoverUrl: g.banner_url && g.banner_url !== cover ? String(g.banner_url) : '',
+      sourceUrl: g.slug ? ('https://lutris.net/games/' + encodeURIComponent(g.slug) + '/') : '',
+      totalUnits: 0,
+      provider: 'Lutris',
+      _bannerOnly: isBannerOnly
+    };
+
+    var existing = byTitle[titleKey];
+    if (!existing) {
+      byTitle[titleKey] = candidate;
+    } else {
+      // Prefer entry with vertical coverart and release year
+      var existRank = (existing._bannerOnly ? 0 : 2) + (existing.year ? 1 : 0);
+      var candRank = (candidate._bannerOnly ? 0 : 2) + (candidate.year ? 1 : 0);
+      if (candRank > existRank) {
+        byTitle[titleKey] = candidate;
+      }
+    }
+  }
+
+  var list = [];
+  for (var tk in byTitle) {
+    if (Object.prototype.hasOwnProperty.call(byTitle, tk)) {
+      list.push(byTitle[tk]);
+    }
+  }
+  list.sort(function(a, b) {
+    return scoreGameResult_(b, [query]) - scoreGameResult_(a, [query]);
+  });
+  return list.slice(0, 6);
+}
+
+// --- Provider: Shikimori (Free, no key, great RU anime/manga search) ---
+function searchShikimori_(query, endpoint) {
+  var ep = endpoint === 'mangas' ? 'mangas' : 'animes';
+  var url = 'https://shikimori.one/api/' + ep + '?search=' + encodeURIComponent(query) + '&limit=5';
   var json = fetchJsonSafe_(url, { headers: { 'User-Agent': 'MediaListPersonalTracker/1.0' } });
   if (!Array.isArray(json)) return [];
   var out = [];
@@ -1407,7 +1640,7 @@ function searchShikimori_(query) {
       creator: '',
       coverUrl: cover,
       sourceUrl: a.url ? ('https://shikimori.one' + a.url) : '',
-      totalUnits: Number(a.episodes || a.episodes_aired || 0) || 0,
+      totalUnits: Number(a.episodes || a.episodes_aired || a.chapters || 0) || 0,
       provider: 'Shikimori'
     });
   }
@@ -1415,8 +1648,9 @@ function searchShikimori_(query) {
 }
 
 // --- Provider: AniList GraphQL (Free, no key) ---
-function searchAniList_(query) {
-  var gql = 'query ($search: String) { Page(page: 1, perPage: 5) { media(search: $search, type: ANIME) { id title { romaji english native } seasonYear episodes coverImage { large } siteUrl studios(isMain: true) { nodes { name } } } } }';
+function searchAniList_(query, mediaType) {
+  var type = mediaType === 'MANGA' ? 'MANGA' : 'ANIME';
+  var gql = 'query ($search: String) { Page(page: 1, perPage: 5) { media(search: $search, type: ' + type + ') { id title { romaji english native } seasonYear episodes chapters coverImage { large } siteUrl studios(isMain: true) { nodes { name } } } } }';
   var json = fetchJsonSafe_('https://graphql.anilist.co', {
     method: 'post',
     contentType: 'application/json',
@@ -1437,7 +1671,7 @@ function searchAniList_(query) {
       creator: String(studio || ''),
       coverUrl: String(cover),
       sourceUrl: String(m.siteUrl || ''),
-      totalUnits: Number(m.episodes || 0) || 0,
+      totalUnits: Number(m.episodes || m.chapters || 0) || 0,
       provider: 'AniList'
     });
   }
@@ -1445,8 +1679,9 @@ function searchAniList_(query) {
 }
 
 // --- Provider: Jikan v4 / MyAnimeList (Free, no key) ---
-function searchJikan_(query) {
-  var url = 'https://api.jikan.moe/v4/anime?q=' + encodeURIComponent(query) + '&limit=5';
+function searchJikan_(query, endpoint) {
+  var ep = endpoint === 'manga' ? 'manga' : 'anime';
+  var url = 'https://api.jikan.moe/v4/' + ep + '?q=' + encodeURIComponent(query) + '&limit=5';
   var json = fetchJsonSafe_(url);
   if (!json || !Array.isArray(json.data)) return [];
   var out = [];
@@ -1461,7 +1696,7 @@ function searchJikan_(query) {
       creator: (a.studios && a.studios[0] && a.studios[0].name) ? String(a.studios[0].name) : '',
       coverUrl: String(cover),
       sourceUrl: String(a.url || ''),
-      totalUnits: Number(a.episodes || 0) || 0,
+      totalUnits: Number(a.episodes || a.chapters || 0) || 0,
       provider: 'MAL'
     });
   }
@@ -1568,14 +1803,7 @@ function searchTvMaze_(query) {
 }
 
 // --- Provider: Wikipedia PageImages (Free, no key, pilicense=any unlocks fair-use covers/posters) ---
-function searchWikipedia_(query, lang) {
-  var host = lang === 'en' ? 'en.wikipedia.org' : 'ru.wikipedia.org';
-  var url = 'https://' + host + '/w/api.php?action=query&generator=search&gsrsearch=' +
-    encodeURIComponent(query) +
-    '&gsrlimit=8&prop=pageimages|info&inprop=url&pilicense=any&pithumbsize=500&format=json&origin=*';
-  var json = fetchJsonSafe_(url, {
-    headers: { 'User-Agent': 'MediaListApp/1.0 (https://github.com/cybspace/lists_tracker)' }
-  });
+function parseWikipediaPages_(json) {
   var pages = json && json.query && json.query.pages;
   if (!pages) return [];
   var list = Object.keys(pages).map(function(k) { return pages[k]; });
@@ -1587,6 +1815,7 @@ function searchWikipedia_(query, lang) {
     var p = list[i];
     if (!p || !p.thumbnail || !p.thumbnail.source) continue;
     var src = String(p.thumbnail.source);
+    var isSvg = /\.svg(\.png)?(\?|$)/i.test(src);
     var entry = {
       title: String(p.title || ''),
       originalTitle: '',
@@ -1595,15 +1824,38 @@ function searchWikipedia_(query, lang) {
       coverUrl: src,
       sourceUrl: String(p.fullurl || ''),
       totalUnits: 0,
-      provider: 'Wikipedia'
+      provider: 'Wikipedia',
+      _isSvg: isSvg
     };
-    if (/\.svg(\.png)?$/i.test(src)) {
+    if (isSvg) {
       fallbackSvg.push(entry);
     } else {
       raster.push(entry);
     }
   }
   return raster.concat(fallbackSvg);
+}
+
+function searchWikipedia_(query, lang) {
+  var host = lang === 'en' ? 'en.wikipedia.org' : 'ru.wikipedia.org';
+  var headers = {
+    'User-Agent': 'MediaListApp/1.0 (https://github.com/cybspace/lists_tracker)',
+    'Api-User-Agent': 'MediaListApp/1.0 (https://github.com/cybspace/lists_tracker)'
+  };
+
+  // Prefer prefixsearch first: avoids CirrusSearch 'cirrussearch-too-busy-error' throttling
+  var prefixUrl = 'https://' + host + '/w/api.php?action=query&generator=prefixsearch&gpssearch=' +
+    encodeURIComponent(query) +
+    '&gpslimit=8&prop=pageimages|info&inprop=url&pilicense=any&pithumbsize=500&format=json&origin=*';
+  var out = parseWikipediaPages_(fetchJsonSafe_(prefixUrl, { headers: headers }));
+
+  if (out.length < 3) {
+    var searchUrl = 'https://' + host + '/w/api.php?action=query&generator=search&gsrsearch=' +
+      encodeURIComponent(query) +
+      '&gsrlimit=8&prop=pageimages|info&inprop=url&pilicense=any&pithumbsize=500&format=json&origin=*';
+    out = dedupeSearchResults_(out.concat(parseWikipediaPages_(fetchJsonSafe_(searchUrl, { headers: headers }))));
+  }
+  return out;
 }
 
 // --- Optional Keyed Providers (activated only if key exists in Script Properties) ---
@@ -1813,11 +2065,12 @@ function decodeHtmlEntities_(str) {
 
 function detectCategoryFromUrl_(url) {
   var u = String(url || '').toLowerCase();
-  if (/youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|rutube\.ru|vkvideo/.test(u)) return 'video';
   if (/steampowered\.com|gog\.com|epicgames\.com|rawg\.io|igdb\.com/.test(u)) return 'game';
   if (/shikimori\.|myanimelist\.net|anilist\.co/.test(u)) return 'anime';
   if (/kinopoisk\.ru|imdb\.com|themoviedb\.org|letterboxd\.com/.test(u)) return 'movie';
+  if (/mangadex\.org|mangalib\.me|remanga\.org/.test(u)) return 'manga';
   if (/goodreads\.com|livelib\.ru|litres\.ru|openlibrary\.org|books\.google/.test(u)) return 'book';
+  if (/habr\.com|medium\.com|substack\.com|vc\.ru/.test(u)) return 'article';
   return 'other';
 }
 

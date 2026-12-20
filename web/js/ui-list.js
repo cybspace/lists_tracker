@@ -3,65 +3,62 @@ import { telegram } from './telegram.js';
 import { showToast } from './modal.js';
 import { openItemEditor, openItemDetailModal, openQuickCompleteModal } from './ui-editor.js';
 import {
+  STATUS_ORDER,
   STATUS_LABELS,
+  getContentType,
+  getSubgenreMeta,
+  getSubgenreIdForCategory,
+  getContentTypeForCategory,
+  normalizeStatus,
+  resolveCoverUrls,
   escapeHtml,
-  formatDateRu,
   formatProgress,
   getProgressPercent,
   renderCoverMarkup,
   bindCoverImageFallbacks
 } from './utils.js';
 
-const PRIORITY_WEIGHT = { high: 3, normal: 2, low: 1 };
+// Per-tab persistent DOM state to guarantee cover <img> nodes are never needlessly recreated
+const tabStateMap = new WeakMap();
 
 function matchesSearch(item, q) {
   if (!q) return true;
   const needle = q.toLowerCase();
-  const hay = [
-    item.title,
-    item.original_title,
-    item.creator,
-    item.year,
-    item.notes,
-    Array.isArray(item.tags) ? item.tags.join(' ') : ''
-  ].join(' ').toLowerCase();
+  const hay = [item.title, item.original_title, item.creator, item.year, item.notes]
+    .join(' ')
+    .toLowerCase();
   return hay.includes(needle);
 }
 
-function sortItems(items, sortBy) {
+function sortItemsForStatus(items, status) {
   const arr = items.slice();
-  if (sortBy === 'priority') {
+  if (status === 'in_progress') {
     arr.sort((a, b) =>
-      (PRIORITY_WEIGHT[b.priority] || 2) - (PRIORITY_WEIGHT[a.priority] || 2) ||
-      String(b.added_at || '').localeCompare(String(a.added_at || ''))
+      String(b.updated_at || b.started_at || b.added_at || '')
+        .localeCompare(String(a.updated_at || a.started_at || a.added_at || ''))
     );
-  } else if (sortBy === 'added_desc') {
-    arr.sort((a, b) => String(b.added_at || '').localeCompare(String(a.added_at || '')));
-  } else if (sortBy === 'completed_desc') {
+  } else if (status === 'completed') {
     arr.sort((a, b) =>
-      String(b.completed_at || b.updated_at || '').localeCompare(String(a.completed_at || a.updated_at || ''))
+      String(b.completed_at || b.updated_at || '')
+        .localeCompare(String(a.completed_at || a.updated_at || ''))
     );
-  } else if (sortBy === 'rating_desc') {
+  } else {
     arr.sort((a, b) =>
-      (Number(b.rating) || 0) - (Number(a.rating) || 0) ||
-      String(b.completed_at || '').localeCompare(String(a.completed_at || ''))
+      String(b.added_at || b.updated_at || '')
+        .localeCompare(String(a.added_at || a.updated_at || ''))
     );
-  } else if (sortBy === 'year_desc') {
-    arr.sort((a, b) => (parseInt(b.year, 10) || 0) - (parseInt(a.year, 10) || 0));
-  } else if (sortBy === 'title_asc') {
-    arr.sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'ru'));
   }
   return arr;
 }
 
-function renderStatusBanner(onGoSettings) {
+function renderBannerHtml() {
   if (store.syncStatus === 'auth_error') {
     const uid = store.lastErrorDetails && store.lastErrorDetails.userId;
     return `
       <div class="alert-banner danger">
         <div>
-          <strong>Ошибка доступа:</strong> ${escapeHtml(store.lastError || 'Проверь настройки подключения')}
-          ${uid ? `<div style="margin-top:4px;font-size:12px;">Твой Telegram ID: <code>${escapeHtml(uid)}</code></div>` : ''}
+          <strong>Ошибка доступа:</strong> ${escapeHtml(store.lastError || 'Проверь настройки')}
+          ${uid ? `<div style="margin-top:4px;font-size:12px;">Telegram ID: <code>${escapeHtml(uid)}</code></div>` : ''}
         </div>
         <button type="button" class="btn btn-secondary btn-sm" data-role="go-settings">Настройки</button>
       </div>
@@ -70,9 +67,7 @@ function renderStatusBanner(onGoSettings) {
   if (!store.isConfigured()) {
     return `
       <div class="alert-banner warn">
-        <div>
-          <strong>Локальный режим:</strong> можно добавлять записи уже сейчас, а для синка с Google Sheets и автопоиска обложек подключи GAS.
-        </div>
+        <div><strong>Локальный режим:</strong> подключи Google Apps Script в настройках для синка и обложек.</div>
         <button type="button" class="btn btn-secondary btn-sm" data-role="go-settings">Подключить</button>
       </div>
     `;
@@ -80,26 +75,35 @@ function renderStatusBanner(onGoSettings) {
   return '';
 }
 
-function renderPosterCard(item, mode) {
-  const cat = store.getCategoryById(item.category);
-  const progText = formatProgress(item, cat);
+function buildOverlayHtml(item, cat, showSubBadge) {
+  const normStatus = normalizeStatus(item.status);
+  const progText = normStatus === 'in_progress' ? formatProgress(item, cat) : '';
   const pct = getProgressPercent(item);
-  const isWide = cat.aspect === '16:9';
+  return `
+    <div class="poster-scrim"></div>
+    ${showSubBadge ? `<span class="badge-sub">${escapeHtml(cat.label)}</span>` : ''}
+    ${item.rating ? `<span class="badge-rating">★ ${item.rating}</span>` : ''}
+    ${progText ? `
+      <div class="poster-bottom-overlay">
+        <span class="poster-progress-text">${escapeHtml(progText)}</span>
+        ${item.progress_total > 0 ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
+      </div>
+    ` : ''}
+  `;
+}
 
-  const metaBits = [item.year, item.creator, mode === 'consumed' && item.completed_at ? formatDateRu(item.completed_at) : '']
-    .filter(Boolean)
-    .join(' · ');
-
-  let quickActions = '';
-  if (item.status === 'in_progress') {
-    quickActions = `
+function buildBodyHtml(item) {
+  const normStatus = normalizeStatus(item.status);
+  let actions = '';
+  if (normStatus === 'in_progress') {
+    actions = `
       <div class="poster-actions">
         <button type="button" class="mini-btn primary" data-action="plus" data-id="${escapeHtml(item.id)}">+1</button>
         <button type="button" class="mini-btn success" data-action="complete" data-id="${escapeHtml(item.id)}">✓</button>
       </div>
     `;
-  } else if (item.status === 'planned') {
-    quickActions = `
+  } else if (normStatus === 'planned') {
+    actions = `
       <div class="poster-actions">
         <button type="button" class="mini-btn" data-action="start" data-id="${escapeHtml(item.id)}">▶ Начать</button>
         <button type="button" class="mini-btn success" data-action="complete" data-id="${escapeHtml(item.id)}">✓</button>
@@ -108,358 +112,146 @@ function renderPosterCard(item, mode) {
   }
 
   return `
-    <article class="poster-card" data-open-id="${escapeHtml(item.id)}">
-      <div class="poster-media ${isWide ? 'aspect-wide' : ''}">
-        ${renderCoverMarkup(item, cat)}
-        <div class="poster-scrim"></div>
-        <span class="badge-cat">${escapeHtml(cat.icon)} ${escapeHtml(cat.label)}</span>
-        ${item.rating ? `<span class="badge-rating">★ ${item.rating}</span>` : ''}
-        ${!item.rating && item.status !== 'completed' && item.priority === 'high' ? `<span class="badge-priority high">Важно</span>` : ''}
-        ${!item.rating && item.status !== 'completed' && item.priority === 'low' ? `<span class="badge-priority low">Низк.</span>` : ''}
-        ${progText ? `
-          <div class="poster-bottom-overlay">
-            <span style="font-size:11px;font-weight:700;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,0.8);">${escapeHtml(progText)}</span>
-            ${item.progress_total > 0 ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
-          </div>
-        ` : ''}
-      </div>
-      <div class="poster-body">
-        <h3 class="poster-title">${escapeHtml(item.title)}</h3>
-        ${metaBits ? `<div class="poster-meta">${escapeHtml(metaBits)}</div>` : ''}
-        ${quickActions}
-      </div>
-    </article>
+    <h3 class="poster-title">${escapeHtml(item.title)}</h3>
+    ${actions}
   `;
 }
 
-function renderListRow(item, mode) {
-  const cat = store.getCategoryById(item.category);
-  const progText = formatProgress(item, cat);
-  const pct = getProgressPercent(item);
-  const isWide = cat.aspect === '16:9';
-  const subParts = [
-    `${cat.icon} ${cat.label}`,
-    item.year,
-    item.creator,
-    progText,
-    mode === 'consumed' && item.completed_at ? formatDateRu(item.completed_at) : ''
-  ].filter(Boolean);
+function createOrUpdateCard(cardCache, item, showSubBadge, eager) {
+  const subId = getSubgenreIdForCategory(item.category);
+  const cat = getSubgenreMeta(subId);
+  const resolved = resolveCoverUrls(item);
+  const coverKey = `${resolved.primary}|${resolved.fallback}|${!resolved.primary ? (item.title + '|' + cat.id) : ''}`;
+  const overlaySig = `${showSubBadge ? cat.id : ''}|${item.rating || ''}|${item.status}|${item.progress_current || 0}|${item.progress_total || 0}|${item.progress_unit || ''}`;
+  const bodySig = `${item.title}|${item.status}`;
 
-  let rightActions = '';
-  if (item.status === 'in_progress') {
-    rightActions = `
-      <div class="list-actions-inline">
-        <button type="button" class="mini-btn primary" style="flex:none;padding:0 10px;" data-action="plus" data-id="${escapeHtml(item.id)}">+1</button>
-        <button type="button" class="mini-btn success" style="flex:none;padding:0 9px;" data-action="complete" data-id="${escapeHtml(item.id)}">✓</button>
+  let card = cardCache.get(item.id);
+  if (!card) {
+    card = document.createElement('article');
+    card.className = 'poster-card';
+    card.dataset.openId = item.id;
+    card.innerHTML = `
+      <div class="poster-media">
+        <div class="poster-img-slot" style="width:100%;height:100%;"></div>
+        <div class="poster-overlay-slot"></div>
       </div>
+      <div class="poster-body"></div>
     `;
-  } else if (item.status === 'planned') {
-    rightActions = `
-      <div class="list-actions-inline">
-        <button type="button" class="mini-btn" style="flex:none;padding:0 9px;" data-action="start" data-id="${escapeHtml(item.id)}" title="Начать">▶</button>
-        <button type="button" class="mini-btn success" style="flex:none;padding:0 9px;" data-action="complete" data-id="${escapeHtml(item.id)}" title="Отметить потреблённым">✓</button>
-      </div>
-    `;
-  } else {
-    rightActions = `<span style="font-size:11px;color:var(--text-muted);">${escapeHtml(STATUS_LABELS[item.status] || '')}</span>`;
+    cardCache.set(item.id, card);
   }
 
-  return `
-    <article class="list-row" data-open-id="${escapeHtml(item.id)}">
-      <div class="list-thumb ${isWide ? 'wide' : ''}">
-        ${renderCoverMarkup(item, cat)}
-      </div>
-      <div class="list-info">
-        <div class="list-title-line">
-          <span class="list-title">${escapeHtml(item.title)}</span>
-          ${item.status !== 'completed' && item.priority === 'high' ? `<span class="list-priority-dot" title="Высокий приоритет"></span>` : ''}
-        </div>
-        <div class="list-sub">${escapeHtml(subParts.join(' · '))}</div>
-        ${item.status === 'in_progress' && item.progress_total > 0 ? `
-          <div class="progress-track" style="max-width:200px;margin-top:2px;"><div class="progress-fill" style="width:${pct}%"></div></div>
-        ` : ''}
-        ${Array.isArray(item.tags) && item.tags.length > 0 ? `
-          <div class="list-tags">
-            ${item.tags.slice(0, 4).map((t) => `<span class="tag-pill" data-filter-tag="${escapeHtml(t)}">#${escapeHtml(t)}</span>`).join('')}
-          </div>
-        ` : ''}
-      </div>
-      <div class="list-right">
-        ${item.rating ? `<span class="rating-chip">★ ${item.rating}/10</span>` : ''}
-        ${rightActions}
-      </div>
-    </article>
-  `;
+  // Only touch <img> DOM when cover URL or drive_file_id actually changed!
+  if (card.dataset.coverKey !== coverKey) {
+    const imgSlot = card.querySelector('.poster-img-slot');
+    imgSlot.innerHTML = renderCoverMarkup(item, cat, { eager });
+    bindCoverImageFallbacks(imgSlot);
+    card.dataset.coverKey = coverKey;
+  }
+
+  if (card.dataset.overlaySig !== overlaySig) {
+    card.querySelector('.poster-overlay-slot').innerHTML = buildOverlayHtml(item, cat, showSubBadge);
+    card.dataset.overlaySig = overlaySig;
+  }
+
+  if (card.dataset.bodySig !== bodySig) {
+    card.querySelector('.poster-body').innerHTML = buildBodyHtml(item);
+    card.dataset.bodySig = bodySig;
+  }
+
+  return card;
 }
 
-function renderItemsCollection(items, mode) {
-  if (store.prefs.viewMode === 'list') {
-    return `<div class="compact-list">${items.map((it) => renderListRow(it, mode)).join('')}</div>`;
-  }
-  return `<div class="poster-grid">${items.map((it) => renderPosterCard(it, mode)).join('')}</div>`;
-}
+function ensureTabShell(container, typeId, onGoSettings) {
+  let state = tabStateMap.get(container);
+  if (state) return state;
 
-export function renderListView(container, mode, onGoSettings) {
-  if (!container) return;
-  const isPlanned = mode === 'planned';
-  const catPrefKey = isPlanned ? 'plannedCategory' : 'consumedCategory';
-  const sortPrefKey = isPlanned ? 'plannedSort' : 'consumedSort';
-  const statusPrefKey = isPlanned ? 'plannedStatusFilter' : 'consumedStatusFilter';
-
-  const activeCategory = store.prefs[catPrefKey] || 'all';
-  const activeSort = store.prefs[sortPrefKey] || (isPlanned ? 'priority' : 'completed_desc');
-  const activeStatusFilter = store.prefs[statusPrefKey] || (isPlanned ? 'all' : 'completed');
-  const selectedTag = store.prefs.selectedTag || '';
-  const query = store.searchQuery || '';
-
-  // Pool of items belonging to this tab
-  const tabPool = store.items.filter((it) => {
-    if (isPlanned) {
-      if (activeStatusFilter === 'in_progress') return it.status === 'in_progress';
-      if (activeStatusFilter === 'planned') return it.status === 'planned';
-      return it.status === 'planned' || it.status === 'in_progress';
-    }
-    if (activeStatusFilter === 'all') {
-      return it.status === 'completed' || it.status === 'on_hold' || it.status === 'dropped';
-    }
-    return it.status === activeStatusFilter;
-  });
-
-  // Category counts based on current tabPool
-  const catCounts = new Map();
-  for (const it of tabPool) {
-    catCounts.set(it.category, (catCounts.get(it.category) || 0) + 1);
-  }
-
-  const filtered = sortItems(
-    tabPool.filter((it) => {
-      if (activeCategory !== 'all' && it.category !== activeCategory) return false;
-      if (selectedTag && (!Array.isArray(it.tags) || !it.tags.includes(selectedTag))) return false;
-      return matchesSearch(it, query);
-    }),
-    activeSort
-  );
-
-  // Remember focus if search input was active
-  const hadSearchFocus = document.activeElement &&
-    document.activeElement.dataset &&
-    document.activeElement.dataset.role === `search-${mode}`;
-  const selStart = hadSearchFocus ? document.activeElement.selectionStart : null;
-
-  let contentHtml = '';
-  if (filtered.length === 0) {
-    contentHtml = `
-      <div class="empty-state">
-        <div class="empty-icon">${isPlanned ? '🎬' : '🏆'}</div>
-        <h3>${tabPool.length === 0
-          ? (isPlanned ? 'Список планов пока пуст' : 'Пока нет завершённого контента')
-          : 'Ничего не найдено'}</h3>
-        <p>${tabPool.length === 0
-          ? 'Нажми «+ Добавить», введи название фильма, книги, игры или вставь ссылку — обложка подтянется сама.'
-          : 'Попробуй сбросить фильтры или изменить поисковый запрос.'}</p>
-        <button type="button" class="btn btn-primary" data-role="empty-add">+ Добавить контент</button>
-      </div>
-    `;
-  } else if (isPlanned && activeStatusFilter === 'all') {
-    const inProgress = filtered.filter((it) => it.status === 'in_progress');
-    const planned = filtered.filter((it) => it.status === 'planned');
-    contentHtml = `
-      ${inProgress.length > 0 ? `
-        <div class="section-heading">
-          <h2>🔥 Сейчас в процессе</h2>
-          <span>${inProgress.length}</span>
-        </div>
-        ${renderItemsCollection(inProgress, mode)}
-      ` : ''}
-      ${planned.length > 0 ? `
-        <div class="section-heading">
-          <h2>📌 Запланировано</h2>
-          <span>${planned.length}</span>
-        </div>
-        ${renderItemsCollection(planned, mode)}
-      ` : ''}
-    `;
-  } else {
-    contentHtml = `
-      <div class="section-heading">
-        <h2>${isPlanned ? 'Список' : (STATUS_LABELS[activeStatusFilter] || 'Все записи')}</h2>
-        <span>${filtered.length}</span>
-      </div>
-      ${renderItemsCollection(filtered, mode)}
-    `;
-  }
+  const typeMeta = getContentType(typeId);
+  const hasSubgenres = typeMeta.subgenres.length > 0;
 
   container.innerHTML = `
-    ${renderStatusBanner(onGoSettings)}
-
-    <div class="toolbar">
-      <div class="search-row">
-        <div class="search-input-wrap">
-          <span class="search-icon">🔍</span>
-          <input
-            type="search"
-            class="search-input"
-            data-role="search-${mode}"
-            value="${escapeHtml(query)}"
-            placeholder="Поиск по названию, автору, тегу..."
-          />
-          ${query ? `<button type="button" class="search-clear" data-role="clear-search">✕</button>` : ''}
-        </div>
-        ${isPlanned ? `<button type="button" class="icon-btn accent" data-role="btn-random" title="Случайный выбор">🎲</button>` : ''}
+    <div data-role="banner-slot"></div>
+    <div class="filters-bar">
+      <div class="search-box hidden" data-role="search-box">
+        <input type="search" class="search-input" data-role="search-input" placeholder="Поиск..." />
+        <button type="button" class="search-clear hidden" data-role="search-clear" aria-label="Очистить">✕</button>
       </div>
-
-      <div class="chips-row" data-role="cat-filter">
-        <button type="button" class="chip ${activeCategory === 'all' ? 'active' : ''}" data-cat="all">
-          Все <span class="chip-count">${tabPool.length}</span>
-        </button>
-        ${store.categories.map((c) => {
-          const cnt = catCounts.get(c.id) || 0;
-          return `
-            <button type="button" class="chip ${activeCategory === c.id ? 'active' : ''}" data-cat="${escapeHtml(c.id)}">
-              <span>${escapeHtml(c.icon)}</span>
-              <span>${escapeHtml(c.label)}</span>
-              ${cnt > 0 ? `<span class="chip-count">${cnt}</span>` : ''}
-            </button>
-          `;
-        }).join('')}
+      <div class="status-tabs" data-role="status-tabs">
+        ${STATUS_ORDER.map((st) => `
+          <button type="button" class="status-tab" data-status="${st}">
+            <span>${escapeHtml(STATUS_LABELS[st])}</span>
+            <span class="status-count" data-status-count="${st}">0</span>
+          </button>
+        `).join('')}
       </div>
-
-      <div class="subfilter-row">
-        <div class="segmented" data-role="status-filter">
-          ${isPlanned ? `
-            <button type="button" class="seg-btn ${activeStatusFilter === 'all' ? 'active' : ''}" data-st="all">Все</button>
-            <button type="button" class="seg-btn ${activeStatusFilter === 'in_progress' ? 'active' : ''}" data-st="in_progress">В процессе</button>
-            <button type="button" class="seg-btn ${activeStatusFilter === 'planned' ? 'active' : ''}" data-st="planned">В плане</button>
-          ` : `
-            <button type="button" class="seg-btn ${activeStatusFilter === 'completed' ? 'active' : ''}" data-st="completed">Потреблено</button>
-            <button type="button" class="seg-btn ${activeStatusFilter === 'on_hold' ? 'active' : ''}" data-st="on_hold">Отложено</button>
-            <button type="button" class="seg-btn ${activeStatusFilter === 'dropped' ? 'active' : ''}" data-st="dropped">Брошено</button>
-            <button type="button" class="seg-btn ${activeStatusFilter === 'all' ? 'active' : ''}" data-st="all">Все</button>
-          `}
-        </div>
-
-        <div class="subfilter-right">
-          <select class="sort-select" data-role="sort-select" aria-label="Сортировка">
-            ${isPlanned ? `
-              <option value="priority" ${activeSort === 'priority' ? 'selected' : ''}>По приоритету</option>
-              <option value="added_desc" ${activeSort === 'added_desc' ? 'selected' : ''}>Сначала новые</option>
-              <option value="title_asc" ${activeSort === 'title_asc' ? 'selected' : ''}>По алфавиту</option>
-              <option value="year_desc" ${activeSort === 'year_desc' ? 'selected' : ''}>По году выхода</option>
-            ` : `
-              <option value="completed_desc" ${activeSort === 'completed_desc' ? 'selected' : ''}>Недавние</option>
-              <option value="rating_desc" ${activeSort === 'rating_desc' ? 'selected' : ''}>По оценке ↓</option>
-              <option value="title_asc" ${activeSort === 'title_asc' ? 'selected' : ''}>По алфавиту</option>
-              <option value="year_desc" ${activeSort === 'year_desc' ? 'selected' : ''}>По году выхода</option>
-            `}
-          </select>
-          <div class="view-toggle" data-role="view-mode-switch" role="group" aria-label="Режим отображения">
-            <button type="button" class="view-toggle-btn ${store.prefs.viewMode === 'grid' ? 'active' : ''}" data-view-mode="grid" title="Отображение плиткой">⊞ Плитка</button>
-            <button type="button" class="view-toggle-btn ${store.prefs.viewMode === 'list' ? 'active' : ''}" data-view-mode="list" title="Отображение списком">☰ Список</button>
-          </div>
-        </div>
-      </div>
-
-      ${selectedTag ? `
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="chip active" style="padding:4px 10px;font-size:12px;">
-            #${escapeHtml(selectedTag)}
-            <button type="button" data-role="clear-tag" style="margin-left:4px;color:#fff;font-weight:700;">✕</button>
-          </span>
-        </div>
-      ` : ''}
+      ${hasSubgenres ? `<div class="chips-row" data-role="subgenre-chips"></div>` : ''}
     </div>
-
-    ${contentHtml}
+    <div class="poster-grid" data-role="grid"></div>
+    <div class="empty-state hidden" data-role="empty"></div>
   `;
 
-  bindCoverImageFallbacks(container);
+  state = {
+    typeId,
+    hasSubgenres,
+    bannerSlot: container.querySelector('[data-role="banner-slot"]'),
+    searchBox: container.querySelector('[data-role="search-box"]'),
+    searchInput: container.querySelector('[data-role="search-input"]'),
+    searchClear: container.querySelector('[data-role="search-clear"]'),
+    statusTabs: container.querySelector('[data-role="status-tabs"]'),
+    subgenreChips: container.querySelector('[data-role="subgenre-chips"]'),
+    grid: container.querySelector('[data-role="grid"]'),
+    empty: container.querySelector('[data-role="empty"]'),
+    cardCache: new Map(),
+    lastBannerKey: '',
+    lastSubchipsKey: '',
+    lastGridOrderKey: ''
+  };
 
-  // Restore search focus cleanly
-  const searchInput = container.querySelector(`[data-role="search-${mode}"]`);
-  if (hadSearchFocus && searchInput) {
-    searchInput.focus();
-    if (selStart !== null) {
-      try { searchInput.setSelectionRange(selStart, selStart); } catch (e) {}
-    }
-  }
+  const statusPrefKey = `${typeId}Status`;
+  const subPrefKey = `${typeId}Subgenre`;
 
-  // Bind controls
-  const goSettingsBtn = container.querySelector('[data-role="go-settings"]');
-  if (goSettingsBtn) goSettingsBtn.addEventListener('click', () => onGoSettings());
+  // Bind shell events ONCE
+  state.searchInput.addEventListener('input', (e) => {
+    store.setSearchQuery(e.target.value);
+  });
 
-  if (searchInput) {
-    searchInput.addEventListener('input', (e) => store.setSearchQuery(e.target.value));
-  }
+  state.searchClear.addEventListener('click', () => {
+    store.setSearchQuery('');
+    state.searchInput.focus();
+  });
 
-  const clearSearchBtn = container.querySelector('[data-role="clear-search"]');
-  if (clearSearchBtn) {
-    clearSearchBtn.addEventListener('click', () => store.setSearchQuery(''));
-  }
+  state.statusTabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-status]');
+    if (!btn) return;
+    telegram.haptic('selection');
+    store.setPref({ [statusPrefKey]: btn.dataset.status });
+  });
 
-  const clearTagBtn = container.querySelector('[data-role="clear-tag"]');
-  if (clearTagBtn) {
-    clearTagBtn.addEventListener('click', () => store.setPref({ selectedTag: '' }));
-  }
-
-  const viewSwitch = container.querySelector('[data-role="view-mode-switch"]');
-  if (viewSwitch) {
-    viewSwitch.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-view-mode]');
+  if (state.subgenreChips) {
+    state.subgenreChips.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-sub]');
       if (!btn) return;
-      const nextMode = btn.dataset.viewMode;
-      if (nextMode && nextMode !== store.prefs.viewMode) {
-        telegram.haptic('selection');
-        store.setPref({ viewMode: nextMode });
-      }
-    });
-  }
-
-  const randBtn = container.querySelector('[data-role="btn-random"]');
-  if (randBtn) {
-    randBtn.addEventListener('click', () => {
-      if (filtered.length === 0) {
-        showToast('Нет записей для выбора', 'info');
-        return;
-      }
-      const pick = filtered[Math.floor(Math.random() * filtered.length)];
-      telegram.haptic('medium');
-      showToast(`🎲 Выпало: ${pick.title}`, 'info');
-      openItemDetailModal(pick);
-    });
-  }
-
-  container.querySelector('[data-role="cat-filter"]').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-cat]');
-    if (!btn) return;
-    telegram.haptic('selection');
-    store.setPref({ [catPrefKey]: btn.dataset.cat });
-  });
-
-  container.querySelector('[data-role="status-filter"]').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-st]');
-    if (!btn) return;
-    telegram.haptic('selection');
-    store.setPref({ [statusPrefKey]: btn.dataset.st });
-  });
-
-  container.querySelector('[data-role="sort-select"]').addEventListener('change', (e) => {
-    store.setPref({ [sortPrefKey]: e.target.value });
-  });
-
-  const emptyAddBtn = container.querySelector('[data-role="empty-add"]');
-  if (emptyAddBtn) {
-    emptyAddBtn.addEventListener('click', () => {
-      openItemEditor(null, isPlanned ? 'planned' : 'completed', activeCategory);
-    });
-  }
-
-  // Delegated card / action clicks
-  container.onclick = (e) => {
-    const tagBtn = e.target.closest('[data-filter-tag]');
-    if (tagBtn) {
-      e.stopPropagation();
       telegram.haptic('selection');
-      store.setPref({ selectedTag: tagBtn.dataset.filterTag });
+      const clicked = btn.dataset.sub;
+      const current = store.prefs[subPrefKey] || 'all';
+      const next = clicked === current && clicked !== 'all' ? 'all' : clicked;
+      store.setPref({ [subPrefKey]: next });
+    });
+  }
+
+  container.addEventListener('click', (e) => {
+    const goSettings = e.target.closest('[data-role="go-settings"]');
+    if (goSettings) {
+      onGoSettings();
+      return;
+    }
+
+    const emptyAdd = e.target.closest('[data-role="empty-add"]');
+    if (emptyAdd) {
+      telegram.haptic('light');
+      const activeStatus = store.prefs[statusPrefKey] || 'in_progress';
+      const activeSub = hasSubgenres ? (store.prefs[subPrefKey] || 'all') : 'game';
+      const initCat = activeSub !== 'all' ? activeSub : typeMeta.defaultSubgenre;
+      openItemEditor(null, activeStatus, initCat);
       return;
     }
 
@@ -484,7 +276,7 @@ export function renderListView(container, mode, onGoSettings) {
       } else if (act === 'start') {
         store.upsertItem({ ...item, status: 'in_progress' });
         telegram.haptic('light');
-        showToast(`Начато: ${item.title}`, 'info');
+        showToast(`В процессе: ${item.title}`, 'info');
       } else if (act === 'complete') {
         openQuickCompleteModal(item);
       }
@@ -496,5 +288,140 @@ export function renderListView(container, mode, onGoSettings) {
       const item = store.items.find((x) => x.id === card.dataset.openId);
       if (item) openItemDetailModal(item);
     }
-  };
+  });
+
+  tabStateMap.set(container, state);
+  return state;
+}
+
+export function renderTypeListView(container, typeId, onGoSettings) {
+  if (!container) return;
+  const state = ensureTabShell(container, typeId, onGoSettings);
+  const typeMeta = getContentType(typeId);
+
+  const statusPrefKey = `${typeId}Status`;
+  const subPrefKey = `${typeId}Subgenre`;
+  const activeStatus = store.prefs[statusPrefKey] || 'in_progress';
+  const activeSub = state.hasSubgenres ? (store.prefs[subPrefKey] || 'all') : 'all';
+  const query = store.searchOpen ? (store.searchQuery || '') : '';
+
+  // 1. Update status banner only if changed
+  const bannerKey = `${store.syncStatus === 'auth_error' ? store.lastError : ''}|${store.isConfigured()}`;
+  if (state.lastBannerKey !== bannerKey) {
+    state.bannerSlot.innerHTML = renderBannerHtml();
+    state.lastBannerKey = bannerKey;
+  }
+
+  // 2. Search box visibility & sync value without losing focus
+  state.searchBox.classList.toggle('hidden', !store.searchOpen);
+  if (state.searchInput.value !== store.searchQuery) {
+    state.searchInput.value = store.searchQuery;
+  }
+  state.searchClear.classList.toggle('hidden', !store.searchQuery);
+
+  // 3. Collect all items belonging to this content type
+  const typeItems = store.items.filter((it) => getContentTypeForCategory(it.category) === typeId);
+
+  // Status counts (respecting active subgenre filter so numbers match the tab)
+  const statusCounts = { in_progress: 0, planned: 0, completed: 0 };
+  for (const it of typeItems) {
+    if (activeSub !== 'all' && getSubgenreIdForCategory(it.category) !== activeSub) continue;
+    const st = normalizeStatus(it.status);
+    statusCounts[st]++;
+  }
+
+  for (const st of STATUS_ORDER) {
+    const btn = state.statusTabs.querySelector(`[data-status="${st}"]`);
+    if (btn) btn.classList.toggle('active', st === activeStatus);
+    const cntEl = state.statusTabs.querySelector(`[data-status-count="${st}"]`);
+    if (cntEl) cntEl.textContent = statusCounts[st] > 0 ? String(statusCounts[st]) : '';
+  }
+
+  // 4. Subgenre quick-tap chips (books & videos only)
+  const statusItems = typeItems.filter((it) => normalizeStatus(it.status) === activeStatus);
+
+  if (state.hasSubgenres && state.subgenreChips) {
+    const subCounts = new Map();
+    for (const it of statusItems) {
+      const sid = getSubgenreIdForCategory(it.category);
+      subCounts.set(sid, (subCounts.get(sid) || 0) + 1);
+    }
+
+    const chipsSig = `${activeSub}|${statusItems.length}|` +
+      typeMeta.subgenres.map((sid) => `${sid}:${subCounts.get(sid) || 0}`).join(',');
+
+    if (state.lastSubchipsKey !== chipsSig) {
+      state.subgenreChips.innerHTML = `
+        <button type="button" class="chip ${activeSub === 'all' ? 'active' : ''}" data-sub="all">
+          Все${statusItems.length > 0 ? ` <span class="chip-count">${statusItems.length}</span>` : ''}
+        </button>
+        ${typeMeta.subgenres.map((sid) => {
+          const meta = getSubgenreMeta(sid);
+          const cnt = subCounts.get(sid) || 0;
+          return `
+            <button type="button" class="chip ${activeSub === sid ? 'active' : ''}" data-sub="${escapeHtml(sid)}">
+              ${escapeHtml(meta.plural || meta.label)}${cnt > 0 ? ` <span class="chip-count">${cnt}</span>` : ''}
+            </button>
+          `;
+        }).join('')}
+      `;
+      state.lastSubchipsKey = chipsSig;
+    }
+  }
+
+  // 5. Filter + sort visible items
+  const filtered = sortItemsForStatus(
+    statusItems.filter((it) => {
+      if (activeSub !== 'all' && getSubgenreIdForCategory(it.category) !== activeSub) return false;
+      return matchesSearch(it, query);
+    }),
+    activeStatus
+  );
+
+  // Prune deleted items from cardCache
+  const existingIds = new Set(typeItems.map((it) => it.id));
+  for (const cachedId of state.cardCache.keys()) {
+    if (!existingIds.has(cachedId)) {
+      state.cardCache.delete(cachedId);
+    }
+  }
+
+  // 6. Reconcile grid DOM without recreating existing <img> nodes
+  if (filtered.length === 0) {
+    if (state.grid.childNodes.length > 0) {
+      state.grid.textContent = '';
+      state.lastGridOrderKey = '';
+    }
+    state.grid.classList.add('hidden');
+    state.empty.classList.remove('hidden');
+    state.empty.innerHTML = `
+      <p>${query ? 'Ничего не найдено' : `В разделе «${escapeHtml(STATUS_LABELS[activeStatus])}» пока пусто`}</p>
+      ${!query ? `<button type="button" class="btn btn-primary btn-sm" data-role="empty-add">+ Добавить</button>` : ''}
+    `;
+    return;
+  }
+
+  state.empty.classList.add('hidden');
+  state.grid.classList.remove('hidden');
+
+  const showSubBadge = state.hasSubgenres && activeSub === 'all';
+  const nextNodes = filtered.map((item, idx) =>
+    createOrUpdateCard(state.cardCache, item, showSubBadge, idx < 6)
+  );
+
+  const nextOrderKey = filtered.map((it) => it.id).join(',');
+  if (state.lastGridOrderKey !== nextOrderKey) {
+    // Reorder / attach existing nodes cleanly without innerHTML wipe
+    for (let i = 0; i < nextNodes.length; i++) {
+      const node = nextNodes[i];
+      const currentAtPos = state.grid.children[i];
+      if (currentAtPos !== node) {
+        state.grid.insertBefore(node, currentAtPos || null);
+      }
+    }
+    while (state.grid.children.length > nextNodes.length) {
+      state.grid.removeChild(state.grid.lastChild);
+    }
+    state.lastGridOrderKey = nextOrderKey;
+  }
 }

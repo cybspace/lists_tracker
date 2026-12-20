@@ -1,32 +1,39 @@
 import { store } from './store.js';
 import { telegram } from './telegram.js';
 import { showToast } from './modal.js';
-import { renderListView } from './ui-list.js';
-import { openItemEditor } from './ui-editor.js';
-import { renderStatsView } from './ui-stats.js';
+import { renderTypeListView } from './ui-list.js';
+import { openTypePickerModal } from './ui-editor.js';
 import { renderSettingsView } from './ui-settings.js';
 
 const VIEWS = {
-  planned: () => document.getElementById('view-planned'),
-  consumed: () => document.getElementById('view-consumed'),
-  stats: () => document.getElementById('view-stats'),
+  books: () => document.getElementById('view-books'),
+  games: () => document.getElementById('view-games'),
+  videos: () => document.getElementById('view-videos'),
   settings: () => document.getElementById('view-settings')
 };
 
 const NAV_BTNS = {
-  planned: () => document.getElementById('nav-planned'),
-  consumed: () => document.getElementById('nav-consumed'),
-  stats: () => document.getElementById('nav-stats'),
-  settings: () => document.getElementById('nav-settings')
+  books: () => document.getElementById('nav-books'),
+  games: () => document.getElementById('nav-games'),
+  videos: () => document.getElementById('nav-videos')
+};
+
+const TAB_TITLES = {
+  books: 'Книги',
+  games: 'Игры',
+  videos: 'Видео',
+  settings: 'Настройки'
 };
 
 function switchTab(tab) {
   if (!VIEWS[tab]) return;
   if (store.prefs.activeTab !== tab) {
     telegram.haptic('selection');
+    if (tab === 'settings' && store.searchOpen) {
+      store.searchOpen = false;
+      store.searchQuery = '';
+    }
     store.setPref({ activeTab: tab });
-  } else {
-    renderAll();
   }
 }
 
@@ -44,56 +51,77 @@ function updateSyncIndicator() {
   }
   if (st === 'syncing') {
     label.textContent = 'Синк…';
-  } else if (st === 'synced') {
-    label.textContent = 'Синхр.';
   } else if (st === 'pending') {
-    label.textContent = `Очередь (${store.queue.length})`;
+    label.textContent = `${store.queue.length}`;
   } else if (st === 'offline') {
     label.textContent = 'Офлайн';
   } else if (st === 'auth_error') {
-    label.textContent = 'Нет доступа';
+    label.textContent = 'Доступ';
   } else if (st === 'error') {
     label.textContent = 'Ошибка';
   } else {
-    label.textContent = 'Кэш';
+    label.textContent = '';
   }
 }
 
-function renderAll() {
-  const activeTab = store.prefs.activeTab || 'planned';
+let lastRenderedTab = '';
+
+function renderActiveView(scope = 'all') {
+  updateSyncIndicator();
+
+  // Sync-only updates NEVER touch list DOM or reload images
+  if (scope === 'sync') {
+    if (store.prefs.activeTab === 'settings') {
+      renderSettingsView(VIEWS.settings());
+    }
+    return;
+  }
+
+  const activeTab = store.prefs.activeTab || 'books';
+  const tabChanged = activeTab !== lastRenderedTab;
+  lastRenderedTab = activeTab;
+  const titleEl = document.getElementById('app-title');
   const fab = document.getElementById('fab-add');
+  const searchBtn = document.getElementById('btn-search-toggle');
+  const settingsBtn = document.getElementById('btn-settings');
+
+  if (titleEl) {
+    titleEl.textContent = TAB_TITLES[activeTab] || 'MediaList';
+  }
 
   for (const key of Object.keys(VIEWS)) {
     const viewEl = VIEWS[key]();
+    if (viewEl) viewEl.classList.toggle('active', key === activeTab);
+  }
+
+  for (const key of Object.keys(NAV_BTNS)) {
     const navEl = NAV_BTNS[key]();
-    const isActive = key === activeTab;
-    if (viewEl) viewEl.classList.toggle('active', isActive);
-    if (navEl) navEl.classList.toggle('active', isActive);
+    if (navEl) navEl.classList.toggle('active', key === activeTab);
   }
 
-  if (fab) {
-    fab.classList.toggle('hidden', activeTab === 'settings');
+  const isSettings = activeTab === 'settings';
+  if (fab) fab.classList.toggle('hidden', isSettings);
+  if (searchBtn) {
+    searchBtn.classList.toggle('hidden', isSettings);
+    searchBtn.classList.toggle('active', !isSettings && store.searchOpen);
+  }
+  if (settingsBtn) {
+    settingsBtn.classList.toggle('active', isSettings);
   }
 
-  updateSyncIndicator();
+  if (tabChanged) {
+    if (isSettings) {
+      telegram.setBackButton(() => switchTab(store.prefs.lastContentTab || 'books'));
+    } else {
+      telegram.setBackButton(null);
+    }
+  }
 
-  if (activeTab === 'planned') {
-    renderListView(VIEWS.planned(), 'planned', () => switchTab('settings'));
-  } else if (activeTab === 'consumed') {
-    renderListView(VIEWS.consumed(), 'consumed', () => switchTab('settings'));
-  } else if (activeTab === 'stats') {
-    renderStatsView(VIEWS.stats());
-  } else if (activeTab === 'settings') {
+  if (isSettings) {
     renderSettingsView(VIEWS.settings());
+  } else {
+    renderTypeListView(VIEWS[activeTab](), activeTab, () => switchTab('settings'));
   }
-}
-
-function handleOpenAdd() {
-  telegram.haptic('light');
-  const tab = store.prefs.activeTab;
-  const defaultStatus = tab === 'consumed' ? 'completed' : 'planned';
-  const defaultCat = tab === 'consumed' ? store.prefs.consumedCategory : store.prefs.plannedCategory;
-  openItemEditor(null, defaultStatus, defaultCat);
 }
 
 function bindShellEvents() {
@@ -106,11 +134,38 @@ function bindShellEvents() {
     });
   }
 
-  const btnAddTop = document.getElementById('btn-add-top');
-  if (btnAddTop) btnAddTop.addEventListener('click', handleOpenAdd);
+  const btnSettings = document.getElementById('btn-settings');
+  if (btnSettings) {
+    btnSettings.addEventListener('click', () => {
+      if (store.prefs.activeTab === 'settings') {
+        switchTab(store.prefs.lastContentTab || 'books');
+      } else {
+        switchTab('settings');
+      }
+    });
+  }
+
+  const btnSearch = document.getElementById('btn-search-toggle');
+  if (btnSearch) {
+    btnSearch.addEventListener('click', () => {
+      telegram.haptic('selection');
+      const next = !store.searchOpen;
+      store.setSearchOpen(next);
+      if (next) {
+        const activeView = VIEWS[store.prefs.activeTab]?.();
+        const input = activeView && activeView.querySelector('[data-role="search-input"]');
+        if (input) setTimeout(() => input.focus(), 20);
+      }
+    });
+  }
 
   const fabAdd = document.getElementById('fab-add');
-  if (fabAdd) fabAdd.addEventListener('click', handleOpenAdd);
+  if (fabAdd) {
+    fabAdd.addEventListener('click', () => {
+      telegram.haptic('light');
+      openTypePickerModal();
+    });
+  }
 
   const syncPill = document.getElementById('sync-pill');
   if (syncPill) {
@@ -123,7 +178,7 @@ function bindShellEvents() {
       await store.flushQueue();
       await store.refresh({ force: true });
       if (store.syncStatus === 'synced') {
-        showToast('Данные обновлены', 'success');
+        showToast('Синхронизировано', 'success');
       }
     });
   }
@@ -142,10 +197,9 @@ function registerServiceWorker() {
 
 async function main() {
   bindShellEvents();
-  store.subscribe(() => renderAll());
+  store.subscribe((scope) => renderActiveView(scope));
   registerServiceWorker();
   await store.bootstrap();
-  renderAll();
 }
 
 main();

@@ -1,4 +1,5 @@
-const CACHE_NAME = 'medialist-v2';
+const CACHE_NAME = 'medialist-v3';
+const COVER_CACHE_NAME = 'medialist-covers-v1';
 const NETWORK_TIMEOUT_MS = 2500;
 
 const PRECACHE_ASSETS = [
@@ -18,7 +19,6 @@ const PRECACHE_ASSETS = [
   './js/ui-editor.js',
   './js/ui-list.js',
   './js/ui-settings.js',
-  './js/ui-stats.js',
   './js/utils.js'
 ];
 
@@ -45,7 +45,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== COVER_CACHE_NAME)
+          .map((k) => caches.delete(k))
       ))
       .then(() => self.clients.claim())
   );
@@ -53,6 +55,13 @@ self.addEventListener('activate', (event) => {
 
 function isStaticBinaryAsset(pathname) {
   return /\.(png|svg|ico|webp|woff2?|wasm)$/i.test(pathname);
+}
+
+function isDriveCoverUrl(url) {
+  return (
+    url.hostname === 'lh3.googleusercontent.com' ||
+    (url.hostname === 'drive.google.com' && url.pathname === '/thumbnail')
+  );
 }
 
 function fetchWithTimeout(request, timeoutMs) {
@@ -75,7 +84,19 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Strict bypass for cross-origin requests (GAS, Telegram, external covers, Google Drive)
+
+  // Serve verified Google Drive cover images instantaneously from local Cache Storage
+  if (req.destination === 'image' && isDriveCoverUrl(url)) {
+    event.respondWith(
+      caches.open(COVER_CACHE_NAME)
+        .then((cache) => cache.match(req.url))
+        .then((cached) => cached || fetch(req))
+        .catch(() => fetch(req))
+    );
+    return;
+  }
+
+  // Strict bypass for all other cross-origin requests (GAS, Telegram, external APIs)
   if (url.origin !== self.location.origin) return;
 
   // Navigation requests always resolve to ./index.html (ignore ?api=... query params)

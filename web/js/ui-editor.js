@@ -2,12 +2,18 @@ import { store } from './store.js';
 import { telegram } from './telegram.js';
 import { openModal, closeModal, showToast, confirmAction } from './modal.js';
 import {
+  CONTENT_TYPES,
+  TYPE_ICONS_SVG,
+  STATUS_ORDER,
   STATUS_LABELS,
-  PRIORITY_LABELS,
   UNIT_LABELS,
+  getContentType,
+  getSubgenreMeta,
+  getSubgenreIdForCategory,
+  getContentTypeForCategory,
+  normalizeStatus,
   escapeHtml,
   generateId,
-  parseTagsInput,
   todayDateMoscow,
   formatDateRu,
   formatProgress,
@@ -22,109 +28,147 @@ import {
   debounce
 } from './utils.js';
 
-export function openItemEditor(existingItem = null, defaultStatus = 'planned', defaultCategory = '') {
+/**
+ * Step 1 of creation flow: pick one of the 3 content types (Книги, Игры, Видео).
+ */
+export function openTypePickerModal() {
+  const html = `
+    <div class="type-picker-grid" data-role="type-picker">
+      ${CONTENT_TYPES.map((t) => `
+        <button type="button" class="type-pick-card" data-pick-type="${escapeHtml(t.id)}">
+          <span class="type-pick-icon">${TYPE_ICONS_SVG[t.id] || ''}</span>
+          <span class="type-pick-info">
+            <span class="type-pick-title">${escapeHtml(t.label)}</span>
+            <span class="type-pick-hint">${escapeHtml(t.hint)}</span>
+          </span>
+        </button>
+      `).join('')}
+    </div>
+  `;
+
+  const body = openModal({ title: 'Что добавить?', content: html });
+  if (!body) return;
+
+  body.querySelector('[data-role="type-picker"]').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pick-type]');
+    if (!btn) return;
+    telegram.haptic('selection');
+    const typeId = btn.dataset.pickType;
+    const typeMeta = getContentType(typeId);
+    const statusPrefKey = `${typeId}Status`;
+    const subPrefKey = `${typeId}Subgenre`;
+    const defaultStatus = store.prefs[statusPrefKey] || 'planned';
+    const curSub = store.prefs[subPrefKey] || 'all';
+    const initCat = typeMeta.subgenres.length > 0 && curSub !== 'all'
+      ? curSub
+      : typeMeta.defaultSubgenre;
+
+    openItemEditor(null, defaultStatus, initCat);
+  });
+}
+
+export function openItemEditor(existingItem = null, defaultStatus = 'planned', defaultCategory = 'book') {
   const isEdit = Boolean(existingItem);
   const draftId = isEdit ? existingItem.id : generateId();
   const initialCategory = isEdit
-    ? existingItem.category
-    : (defaultCategory && defaultCategory !== 'all' ? defaultCategory : (store.categories[0]?.id || 'movie'));
-  const initialCatObj = store.getCategoryById(initialCategory);
+    ? getSubgenreIdForCategory(existingItem.category)
+    : getSubgenreIdForCategory(defaultCategory || 'book');
+  const initialCatObj = getSubgenreMeta(initialCategory);
+  const typeId = getContentTypeForCategory(initialCategory);
+  const typeMeta = getContentType(typeId);
+  const hasSubgenres = typeMeta.subgenres.length > 0;
+  const initialStatus = isEdit ? normalizeStatus(existingItem.status) : normalizeStatus(defaultStatus);
 
   const formState = {
     id: draftId,
     title: isEdit ? existingItem.title : '',
     original_title: isEdit ? existingItem.original_title : '',
     category: initialCategory,
-    status: isEdit ? existingItem.status : defaultStatus,
+    status: initialStatus,
     cover_url: isEdit ? existingItem.cover_url : '',
     drive_file_id: isEdit ? existingItem.drive_file_id : '',
     source_url: isEdit ? existingItem.source_url : '',
     creator: isEdit ? existingItem.creator : '',
     year: isEdit ? existingItem.year : '',
     rating: isEdit ? existingItem.rating : null,
-    priority: isEdit ? existingItem.priority : 'normal',
     progress_current: isEdit ? existingItem.progress_current : 0,
     progress_total: isEdit ? existingItem.progress_total : 0,
     progress_unit: isEdit ? (existingItem.progress_unit || initialCatObj.unit) : initialCatObj.unit,
-    tags: isEdit && Array.isArray(existingItem.tags) ? existingItem.tags.join(', ') : '',
     notes: isEdit ? existingItem.notes : '',
-    reconsume_count: isEdit ? existingItem.reconsume_count : 0,
-    completed_at: isEdit ? existingItem.completed_at : (defaultStatus === 'completed' ? todayDateMoscow() : ''),
+    completed_at: isEdit ? existingItem.completed_at : (initialStatus === 'completed' ? todayDateMoscow() : ''),
     manualCoverTouched: isEdit && Boolean(existingItem.cover_url),
     candidates: []
   };
 
   let searchAbort = null;
-  const popularTags = store.getAllTags().slice(0, 8);
+
+  const modalTitle = isEdit
+    ? 'Редактировать'
+    : (typeId === 'games' ? 'Новая игра' : (typeId === 'books' ? 'Новая книга' : 'Новое видео'));
 
   const html = `
     <form class="form-stack" data-role="editor-form">
-      <div class="field">
-        <label>Категория</label>
-        <div class="chips-row" data-role="cat-chips">
-          ${store.categories.map((c) => `
-            <button type="button" class="chip ${c.id === formState.category ? 'active' : ''}" data-cat="${escapeHtml(c.id)}">
-              <span>${escapeHtml(c.icon)}</span>
-              <span>${escapeHtml(c.label)}</span>
-            </button>
-          `).join('')}
+      ${hasSubgenres ? `
+        <div class="field">
+          <label>Поджанр</label>
+          <div class="chips-row" data-role="sub-chips">
+            ${typeMeta.subgenres.map((sid) => {
+              const sub = getSubgenreMeta(sid);
+              return `
+                <button type="button" class="chip ${sid === formState.category ? 'active' : ''}" data-cat="${escapeHtml(sid)}">
+                  ${escapeHtml(sub.label)}
+                </button>
+              `;
+            }).join('')}
+          </div>
         </div>
-      </div>
+      ` : ''}
 
       <div class="field">
-        <label>Название или ссылка (YouTube, Steam, Кинопоиск...)</label>
+        <label>Название или ссылка</label>
         <div class="search-row">
-          <input class="input" type="text" name="title" value="${escapeHtml(formState.title)}" placeholder="Например: Дюна, Ведьмак 3 или ссылка..." autocomplete="off" required />
-          <button type="button" class="icon-btn accent" data-role="btn-search-cover" title="Найти обложку в интернете">🔍</button>
+          <input class="input" type="text" name="title" value="${escapeHtml(formState.title)}" placeholder="Введите название или URL..." autocomplete="off" required />
+          <button type="button" class="icon-btn accent" data-role="btn-search-cover" title="Найти обложку">🔍</button>
         </div>
         <div class="duplicate-warn hidden" data-role="dup-warn"></div>
       </div>
 
       <div class="field">
-        <label>Обложка (автопоиск + вечное хранение в Google Drive)</label>
+        <label>Обложка</label>
         <div class="cover-editor-box">
           <div class="cover-preview-wrap" data-role="cover-preview"></div>
           <div class="cover-controls">
             <div class="cover-actions-row">
-              <button type="button" class="btn btn-secondary btn-sm" data-role="btn-search-cover-2">🔍 Найти</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-role="btn-search-cover-2">Найти</button>
               <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
-                📷 Своя
+                Своя
                 <input type="file" accept="image/*" class="hidden" data-role="file-cover" />
               </label>
-              <button type="button" class="btn btn-secondary btn-sm" data-role="btn-clear-cover">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-role="btn-clear-cover" title="Очистить">✕</button>
             </div>
-            <input class="input" type="url" name="cover_url" value="${escapeHtml(formState.cover_url)}" placeholder="Прямой URL картинки (опционально)" />
             <div class="cover-status-text" data-role="cover-status">
               ${formState.cover_url
-                ? (isDriveUrl(formState.cover_url) ? '☁️ Сохранено на Google Диске' : '🌐 При сохранении скопируется на Google Диск')
-                : 'Введи название — обложка подтянется автоматически'}
+                ? (isDriveUrl(formState.cover_url) ? 'Сохранено на Google Диске' : 'Скопируется на Google Диск при сохранении')
+                : 'Подтянется автоматически по названию'}
             </div>
           </div>
         </div>
         <div class="cover-candidates hidden" data-role="candidates"></div>
       </div>
 
-      <div class="grid-2">
-        <div class="field">
-          <label>Статус</label>
-          <select class="select" name="status">
-            ${Object.entries(STATUS_LABELS).map(([k, v]) => `
-              <option value="${k}" ${formState.status === k ? 'selected' : ''}>${escapeHtml(v)}</option>
-            `).join('')}
-          </select>
-        </div>
-        <div class="field">
-          <label>Приоритет (для плана)</label>
-          <select class="select" name="priority">
-            ${Object.entries(PRIORITY_LABELS).map(([k, v]) => `
-              <option value="${k}" ${formState.priority === k ? 'selected' : ''}>${escapeHtml(v)}</option>
-            `).join('')}
-          </select>
+      <div class="field">
+        <label>Статус</label>
+        <div class="status-tabs" data-role="status-picker">
+          ${STATUS_ORDER.map((st) => `
+            <button type="button" class="status-tab ${formState.status === st ? 'active' : ''}" data-st="${st}">
+              ${escapeHtml(STATUS_LABELS[st])}
+            </button>
+          `).join('')}
         </div>
       </div>
 
       <div class="field">
-        <label>Оценка (1–10) <span style="color:var(--text-muted);font-weight:400;">— нажми повторно, чтобы снять</span></label>
+        <label>Оценка (1–10)</label>
         <div class="rating-bar" data-role="rating-bar">
           ${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `
             <button type="button" class="rating-num-btn ${formState.rating === n ? 'active' : ''}" data-rating="${n}">${n}</button>
@@ -142,7 +186,7 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
           <input class="input" type="number" min="0" step="1" name="progress_total" value="${escapeHtml(formState.progress_total)}" />
         </div>
         <div class="field">
-          <label>Единица</label>
+          <label>Ед.</label>
           <select class="select" name="progress_unit">
             ${Object.entries(UNIT_LABELS).map(([k, v]) => `
               <option value="${k}" ${formState.progress_unit === k ? 'selected' : ''}>${escapeHtml(v)}</option>
@@ -151,64 +195,54 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="field">
-          <label>Автор / Режиссёр / Студия</label>
-          <input class="input" type="text" name="creator" value="${escapeHtml(formState.creator)}" placeholder="Опционально" />
-        </div>
-        <div class="field">
-          <label>Год выхода</label>
-          <input class="input" type="text" name="year" value="${escapeHtml(formState.year)}" placeholder="2024" maxlength="12" />
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="field">
-          <label>Дата завершения</label>
-          <input class="input" type="date" name="completed_at" value="${escapeHtml((formState.completed_at || '').slice(0, 10))}" />
-        </div>
-        <div class="field">
-          <label>Повторов (пересмотрено)</label>
-          <input class="input" type="number" min="0" max="99" name="reconsume_count" value="${escapeHtml(formState.reconsume_count)}" />
-        </div>
-      </div>
-
       <div class="field">
-        <label>Теги (через запятую)</label>
-        <input class="input" type="text" name="tags" value="${escapeHtml(formState.tags)}" placeholder="кооп, классика, sci-fi" />
-        ${popularTags.length > 0 ? `
-          <div class="chips-row" data-role="quick-tags">
-            ${popularTags.map((t) => `
-              <button type="button" class="tag-pill" data-add-tag="${escapeHtml(t.tag)}">#${escapeHtml(t.tag)}</button>
-            `).join('')}
+        <label>Заметка</label>
+        <textarea class="textarea" name="notes" placeholder="Короткий отзыв или заметка...">${escapeHtml(formState.notes)}</textarea>
+      </div>
+
+      <details class="extra-details">
+        <summary>Дополнительно</summary>
+        <div class="form-stack">
+          <div class="grid-2">
+            <div class="field">
+              <label>Автор / студия</label>
+              <input class="input" type="text" name="creator" value="${escapeHtml(formState.creator)}" placeholder="Опционально" />
+            </div>
+            <div class="field">
+              <label>Год</label>
+              <input class="input" type="text" name="year" value="${escapeHtml(formState.year)}" placeholder="2025" maxlength="12" />
+            </div>
           </div>
-        ` : ''}
-      </div>
-
-      <div class="field">
-        <label>Оригинальное название</label>
-        <input class="input" type="text" name="original_title" value="${escapeHtml(formState.original_title)}" placeholder="Опционально" />
-      </div>
-
-      <div class="field">
-        <label>Ссылка на источник</label>
-        <input class="input" type="url" name="source_url" value="${escapeHtml(formState.source_url)}" placeholder="https://..." />
-      </div>
-
-      <div class="field">
-        <label>Заметка / отзыв</label>
-        <textarea class="textarea" name="notes" placeholder="Впечатления, кто посоветовал, на чём остановился...">${escapeHtml(formState.notes)}</textarea>
-      </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>Оригинальное название</label>
+              <input class="input" type="text" name="original_title" value="${escapeHtml(formState.original_title)}" />
+            </div>
+            <div class="field">
+              <label>Дата завершения</label>
+              <input class="input" type="date" name="completed_at" value="${escapeHtml((formState.completed_at || '').slice(0, 10))}" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Ссылка на источник</label>
+            <input class="input" type="url" name="source_url" value="${escapeHtml(formState.source_url)}" placeholder="https://..." />
+          </div>
+          <div class="field">
+            <label>Прямой URL обложки</label>
+            <input class="input" type="url" name="cover_url" value="${escapeHtml(formState.cover_url)}" placeholder="https://..." />
+          </div>
+        </div>
+      </details>
 
       <div class="modal-footer-actions">
         ${isEdit ? `<button type="button" class="btn btn-danger" data-role="btn-delete">Удалить</button>` : ''}
-        <button type="submit" class="btn btn-primary" style="flex:1;">${isEdit ? 'Сохранить' : 'Добавить в список'}</button>
+        <button type="submit" class="btn btn-primary" style="flex:1;">${isEdit ? 'Сохранить' : 'Добавить'}</button>
       </div>
     </form>
   `;
 
   const body = openModal({
-    title: isEdit ? 'Редактировать запись' : 'Новый контент',
+    title: modalTitle,
     content: html,
     onClose: () => {
       if (searchAbort) searchAbort.abort();
@@ -219,7 +253,6 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
   const form = body.querySelector('[data-role="editor-form"]');
   const titleInput = form.querySelector('input[name="title"]');
   const coverUrlInput = form.querySelector('input[name="cover_url"]');
-  const statusSelect = form.querySelector('select[name="status"]');
   const unitSelect = form.querySelector('select[name="progress_unit"]');
   const completedInput = form.querySelector('input[name="completed_at"]');
   const previewWrap = form.querySelector('[data-role="cover-preview"]');
@@ -228,32 +261,44 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
   const dupWarnEl = form.querySelector('[data-role="dup-warn"]');
 
   function renderPreview() {
-    const cat = store.getCategoryById(formState.category);
-    if (formState.cover_url) {
+    const cat = getSubgenreMeta(formState.category);
+    if (formState.cover_url || formState.drive_file_id) {
       previewWrap.innerHTML = `
         ${renderCoverMarkup({
           title: titleInput.value || formState.title,
           cover_url: formState.cover_url,
           drive_file_id: formState.drive_file_id
-        }, cat)}
-        ${isDriveUrl(formState.cover_url) ? '<span class="cover-drive-badge">☁️ Drive</span>' : ''}
+        }, cat, { eager: true })}
+        ${isDriveUrl(formState.cover_url) ? '<span class="cover-drive-badge">Drive</span>' : ''}
       `;
       bindCoverImageFallbacks(previewWrap);
     } else {
-      previewWrap.innerHTML = renderPlaceholderMarkup(titleInput.value || 'Обложка', cat);
+      previewWrap.innerHTML = renderPlaceholderMarkup(titleInput.value || cat.label, cat);
     }
   }
 
   function updateDuplicateWarning() {
     const dup = store.findDuplicate(titleInput.value, isEdit ? existingItem.id : '');
     if (dup) {
-      const statusText = STATUS_LABELS[dup.status] || dup.status;
-      const ratingText = dup.rating ? ` · ★ ${dup.rating}/10` : '';
-      dupWarnEl.textContent = `⚠️ Похоже, «${dup.title}» уже есть в списке (${statusText}${ratingText})`;
+      const stLabel = STATUS_LABELS[normalizeStatus(dup.status)] || dup.status;
+      dupWarnEl.textContent = `Уже есть в списке: «${dup.title}» (${stLabel})`;
       dupWarnEl.classList.remove('hidden');
     } else {
       dupWarnEl.classList.add('hidden');
     }
+  }
+
+  function selectSubgenre(catId) {
+    if (hasSubgenres && !typeMeta.subgenres.includes(catId)) return;
+    formState.category = catId;
+    const cat = getSubgenreMeta(catId);
+    form.querySelectorAll('[data-cat]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.cat === catId);
+    });
+    if (!isEdit && cat && cat.unit) {
+      unitSelect.value = cat.unit;
+    }
+    renderPreview();
   }
 
   function applyCandidate(cand, fillTitleIfUrl = false) {
@@ -262,15 +307,15 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     formState.drive_file_id = '';
     coverUrlInput.value = formState.cover_url;
     coverStatusEl.textContent = formState.cover_url
-      ? `Выбрано (${cand.provider || 'Интернет'}) — при сохранении скопируется на Google Диск`
+      ? `Выбрано (${cand.provider || 'Интернет'}) — сохранится на Google Диск`
       : 'Обложка не найдена';
 
     if (fillTitleIfUrl && cand.title) {
       titleInput.value = cand.title;
       updateDuplicateWarning();
     }
-    if (cand.category && store.categories.some((c) => c.id === cand.category)) {
-      selectCategory(cand.category);
+    if (cand.category && hasSubgenres && typeMeta.subgenres.includes(cand.category)) {
+      selectSubgenre(cand.category);
     }
 
     const origInput = form.querySelector('input[name="original_title"]');
@@ -317,30 +362,18 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     bindCoverImageFallbacks(candidatesEl);
   }
 
-  function selectCategory(catId) {
-    formState.category = catId;
-    const cat = store.getCategoryById(catId);
-    form.querySelectorAll('[data-cat]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.cat === catId);
-    });
-    if (!isEdit && cat && cat.unit) {
-      unitSelect.value = cat.unit;
-    }
-    renderPreview();
-  }
-
   async function runCoverSearch({ explicit = false } = {}) {
     const q = titleInput.value.trim();
     if (q.length < 2) {
-      if (explicit) showToast('Введи хотя бы 2 символа названия', 'info');
+      if (explicit) showToast('Введи хотя бы 2 символа', 'info');
       return;
     }
     if (!store.isConfigured()) {
-      coverStatusEl.textContent = 'Подключи Google Apps Script в «Настройках» для автопоиска обложек';
+      coverStatusEl.textContent = 'Подключи GAS в настройках для автопоиска';
       return;
     }
     if (!navigator.onLine) {
-      coverStatusEl.textContent = 'Офлайн: обложку можно подобрать позже или вставить URL';
+      coverStatusEl.textContent = 'Офлайн: обложку можно добавить позже';
       return;
     }
 
@@ -348,33 +381,32 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     searchAbort = new AbortController();
 
     const isUrlQuery = looksLikeUrl(q);
-    if (isUrlQuery) {
+    if (isUrlQuery && hasSubgenres) {
       const detected = detectCategoryFromUrl(q);
-      if (detected && detected !== 'other') selectCategory(detected);
+      if (typeMeta.subgenres.includes(detected)) selectSubgenre(detected);
     }
 
-    coverStatusEl.textContent = isUrlQuery ? '⏳ Загружаю данные по ссылке...' : '⏳ Ищу обложку в интернете...';
+    coverStatusEl.textContent = isUrlQuery ? 'Загружаю по ссылке…' : 'Ищу обложку…';
 
     try {
       const res = await store.searchMedia(q, formState.category, searchAbort.signal);
       const list = (res && Array.isArray(res.results)) ? res.results : [];
       formState.candidates = list;
       if (list.length === 0) {
-        coverStatusEl.textContent = 'Ничего не нашлось. Попробуй другое название или загрузи свою картинку.';
+        coverStatusEl.textContent = 'Ничего не найдено';
         renderCandidates();
         return;
       }
 
-      // Automatically apply the first result if user hasn't picked/uploaded a custom cover yet (or clicked Search explicitly)
       if (!formState.manualCoverTouched || explicit || isUrlQuery) {
         applyCandidate(list[0], isUrlQuery);
       } else {
-        coverStatusEl.textContent = `Найдено вариантов: ${list.length}`;
+        coverStatusEl.textContent = `Найдено: ${list.length}`;
         renderCandidates();
       }
     } catch (err) {
       if (err && err.name === 'AbortError') return;
-      coverStatusEl.textContent = 'Не удалось выполнить поиск: ' + ((err && err.message) || 'ошибка сети');
+      coverStatusEl.textContent = 'Ошибка поиска: ' + ((err && err.message) || 'сеть');
     }
   }
 
@@ -384,14 +416,30 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     }
   }, 550);
 
-  // Event bindings
-  form.querySelector('[data-role="cat-chips"]').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-cat]');
+  // Bindings
+  const subChipsEl = form.querySelector('[data-role="sub-chips"]');
+  if (subChipsEl) {
+    subChipsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-cat]');
+      if (!btn) return;
+      telegram.haptic('selection');
+      selectSubgenre(btn.dataset.cat);
+      if (titleInput.value.trim().length >= 2 && !formState.manualCoverTouched) {
+        runCoverSearch({ explicit: false });
+      }
+    });
+  }
+
+  form.querySelector('[data-role="status-picker"]').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-st]');
     if (!btn) return;
     telegram.haptic('selection');
-    selectCategory(btn.dataset.cat);
-    if (titleInput.value.trim().length >= 2 && !formState.manualCoverTouched) {
-      runCoverSearch({ explicit: false });
+    formState.status = btn.dataset.st;
+    form.querySelectorAll('[data-st]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.st === formState.status);
+    });
+    if (formState.status === 'completed' && !completedInput.value) {
+      completedInput.value = todayDateMoscow();
     }
   });
 
@@ -407,8 +455,7 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
   candidatesEl.addEventListener('click', (e) => {
     const card = e.target.closest('[data-cand-idx]');
     if (!card) return;
-    const idx = Number(card.dataset.candIdx);
-    const cand = formState.candidates[idx];
+    const cand = formState.candidates[Number(card.dataset.candIdx)];
     if (!cand) return;
     telegram.haptic('selection');
     formState.manualCoverTouched = true;
@@ -420,7 +467,7 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     formState.cover_url = coverUrlInput.value.trim();
     formState.drive_file_id = '';
     coverStatusEl.textContent = formState.cover_url
-      ? (isDriveUrl(formState.cover_url) ? '☁️ Сохранено на Google Диске' : '🌐 При сохранении скопируется на Google Диск')
+      ? (isDriveUrl(formState.cover_url) ? 'Сохранено на Google Диске' : 'Скопируется на Google Диск при сохранении')
       : 'Обложка не указана';
     renderPreview();
   });
@@ -435,16 +482,15 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     renderCandidates();
   });
 
-  // Upload custom cover -> WebP 400x600 -> Google Drive
   form.querySelector('[data-role="file-cover"]').addEventListener('change', async (e) => {
     const file = e.target.files && e.target.files[0];
     e.target.value = '';
     if (!file) return;
     if (!store.isConfigured() || !navigator.onLine) {
-      showToast('Загрузка файла на Google Диск требует подключения к серверу', 'error');
+      showToast('Загрузка обложки требует подключения', 'error');
       return;
     }
-    coverStatusEl.textContent = '⏳ Сжимаю в WebP (400×600) и загружаю на Google Диск...';
+    coverStatusEl.textContent = 'Сжимаю и загружаю на Google Диск…';
     try {
       const compressed = await compressImageToWebP(file, 400, 600, 0.8);
       const uploaded = await store.uploadCover({
@@ -457,16 +503,15 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
       formState.drive_file_id = uploaded.driveFileId;
       coverUrlInput.value = uploaded.coverUrl;
       const kb = Math.max(1, Math.round(compressed.sizeBytes / 1024));
-      coverStatusEl.textContent = `☁️ Загружено на Google Диск (${compressed.width}×${compressed.height}, ~${kb} КБ)`;
+      coverStatusEl.textContent = `Загружено на Drive (~${kb} КБ)`;
       renderPreview();
       telegram.haptic('success');
     } catch (err) {
-      coverStatusEl.textContent = 'Ошибка загрузки: ' + ((err && err.message) || 'попробуй ещё раз');
-      showToast(err.message || 'Не удалось загрузить обложку', 'error');
+      coverStatusEl.textContent = 'Ошибка загрузки';
+      showToast((err && err.message) || 'Не удалось загрузить', 'error');
     }
   });
 
-  // Rating 1-10 toggle
   form.querySelector('[data-role="rating-bar"]').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-rating]');
     if (!btn) return;
@@ -478,37 +523,14 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     });
   });
 
-  // Quick tags
-  const quickTagsEl = form.querySelector('[data-role="quick-tags"]');
-  if (quickTagsEl) {
-    quickTagsEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-add-tag]');
-      if (!btn) return;
-      const tag = btn.dataset.addTag;
-      const tagsInput = form.querySelector('input[name="tags"]');
-      const current = parseTagsInput(tagsInput.value);
-      if (!current.some((t) => t.toLowerCase() === tag.toLowerCase())) {
-        current.push(tag);
-        tagsInput.value = current.join(', ');
-      }
-      telegram.haptic('selection');
-    });
-  }
-
-  statusSelect.addEventListener('change', () => {
-    if (statusSelect.value === 'completed' && !completedInput.value) {
-      completedInput.value = todayDateMoscow();
-    }
-  });
-
   const deleteBtn = form.querySelector('[data-role="btn-delete"]');
   if (deleteBtn) {
     deleteBtn.addEventListener('click', async () => {
-      const ok = await confirmAction(`Удалить «${existingItem.title}» из списка?`);
+      const ok = await confirmAction(`Удалить «${existingItem.title}»?`);
       if (!ok) return;
       store.deleteItem(existingItem.id);
       telegram.haptic('warning');
-      showToast('Запись удалена', 'info');
+      showToast('Удалено', 'info');
       closeModal();
     });
   }
@@ -522,7 +544,7 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     }
 
     const fd = new FormData(form);
-    const status = String(fd.get('status') || 'planned');
+    const status = formState.status;
     const progCur = Number(fd.get('progress_current')) || 0;
     const progTot = Number(fd.get('progress_total')) || 0;
 
@@ -538,20 +560,34 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
       creator: String(fd.get('creator') || '').trim(),
       year: String(fd.get('year') || '').trim(),
       rating: formState.rating,
-      priority: String(fd.get('priority') || 'normal'),
       progress_current: status === 'completed' && progTot > 0 && progCur < progTot ? progTot : progCur,
       progress_total: progTot,
       progress_unit: String(fd.get('progress_unit') || unitSelect.value),
-      tags: parseTagsInput(fd.get('tags')),
       notes: String(fd.get('notes') || ''),
-      reconsume_count: Number(fd.get('reconsume_count')) || 0,
       completed_at: status === 'completed'
         ? (String(fd.get('completed_at') || '').trim() || todayDateMoscow())
         : String(fd.get('completed_at') || '').trim()
     });
 
+    // Switch to the item's tab & status if adding new so user sees it immediately
+    if (!isEdit) {
+      const targetType = getContentTypeForCategory(formState.category);
+      const targetMeta = getContentType(targetType);
+      const prefPatch = {
+        activeTab: targetType,
+        [`${targetType}Status`]: status
+      };
+      if (targetMeta.subgenres.length > 0) {
+        const curSub = store.prefs[`${targetType}Subgenre`] || 'all';
+        if (curSub !== 'all' && curSub !== formState.category) {
+          prefPatch[`${targetType}Subgenre`] = 'all';
+        }
+      }
+      store.setPref(prefPatch);
+    }
+
     telegram.haptic('success');
-    showToast(isEdit ? 'Изменения сохранены' : 'Добавлено в список', 'success');
+    showToast(isEdit ? 'Сохранено' : 'Добавлено', 'success');
     closeModal();
   });
 
@@ -567,7 +603,7 @@ export function openQuickCompleteModal(item) {
   const html = `
     <form class="form-stack" data-role="complete-form">
       <div style="font-size:14px;color:var(--text-secondary);">
-        Отметить <strong style="color:var(--text-primary);">${escapeHtml(item.title)}</strong> как потреблённое:
+        <strong style="color:var(--text-primary);">${escapeHtml(item.title)}</strong>
       </div>
       <div class="field">
         <label>Оценка (1–10)</label>
@@ -578,21 +614,17 @@ export function openQuickCompleteModal(item) {
         </div>
       </div>
       <div class="field">
-        <label>Дата завершения</label>
-        <input class="input" type="date" name="completed_at" value="${escapeHtml(todayDateMoscow())}" />
-      </div>
-      <div class="field">
-        <label>Короткий отзыв (опционально)</label>
-        <textarea class="textarea" name="notes" placeholder="Как впечатления?">${escapeHtml(item.notes || '')}</textarea>
+        <label>Заметка</label>
+        <textarea class="textarea" name="notes" placeholder="Впечатления...">${escapeHtml(item.notes || '')}</textarea>
       </div>
       <div class="modal-footer-actions">
         <button type="button" class="btn btn-secondary" data-role="qc-cancel">Отмена</button>
-        <button type="submit" class="btn btn-primary" style="flex:1;">Готово ✓</button>
+        <button type="submit" class="btn btn-primary" style="flex:1;">Завершить ✓</button>
       </div>
     </form>
   `;
 
-  const body = openModal({ title: 'Завершить контент', content: html });
+  const body = openModal({ title: 'Завершить', content: html });
   if (!body) return;
   const form = body.querySelector('[data-role="complete-form"]');
 
@@ -618,86 +650,73 @@ export function openQuickCompleteModal(item) {
       status: 'completed',
       rating: chosenRating,
       progress_current: total > 0 ? total : item.progress_current,
-      completed_at: String(fd.get('completed_at') || todayDateMoscow()),
+      completed_at: todayDateMoscow(),
       notes: String(fd.get('notes') || '')
     });
     telegram.haptic('success');
-    showToast('Перенесено в «Потреблено»', 'success');
+    showToast('Завершено', 'success');
     closeModal();
   });
 }
 
 export function openItemDetailModal(item) {
-  const cat = store.getCategoryById(item.category);
+  const subId = getSubgenreIdForCategory(item.category);
+  const cat = getSubgenreMeta(subId);
+  const normStatus = normalizeStatus(item.status);
   const progressText = formatProgress(item, cat);
   const pct = getProgressPercent(item);
-  const inDrive = isDriveUrl(item.cover_url);
+  const inDrive = isDriveUrl(item.cover_url) || Boolean(item.drive_file_id);
 
-  const metaParts = [
-    `${cat.icon} ${cat.label}`,
-    STATUS_LABELS[item.status] || item.status,
-    item.year || '',
-    item.creator || ''
-  ].filter(Boolean);
+  const metaParts = [cat.label, STATUS_LABELS[normStatus], item.year || '', item.creator || ''].filter(Boolean);
 
   const html = `
     <div class="form-stack" data-role="detail-root">
       <div class="detail-hero">
         <div class="detail-cover">
-          ${renderCoverMarkup(item, cat)}
+          ${renderCoverMarkup(item, cat, { eager: true })}
         </div>
         <div class="detail-meta">
           <h3 class="detail-title">${escapeHtml(item.title)}</h3>
           ${item.original_title ? `<div class="detail-orig">${escapeHtml(item.original_title)}</div>` : ''}
           <div style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(metaParts.join(' · '))}</div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">
-            ${item.rating ? `<span class="rating-chip">★ ${item.rating} / 10</span>` : ''}
-            ${item.priority === 'high' && item.status !== 'completed' ? `<span class="tag-pill" style="background:var(--red-soft);color:#ff9494;">Высокий приоритет</span>` : ''}
-            ${item.reconsume_count > 0 ? `<span class="tag-pill">🔁 Повторов: ${item.reconsume_count}</span>` : ''}
-            ${item.cover_url ? `<span class="tag-pill" style="color:${inDrive ? 'var(--green)' : 'var(--text-muted)'};">${inDrive ? '☁️ Обложка в Drive' : '🌐 Внешняя обложка'}</span>` : ''}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+            ${item.rating ? `<span class="rating-chip">★ ${item.rating}/10</span>` : ''}
+            ${item.completed_at && normStatus === 'completed' ? `<span class="pill-muted">${escapeHtml(formatDateRu(item.completed_at))}</span>` : ''}
           </div>
-          ${item.completed_at ? `<div style="font-size:12px;color:var(--text-muted);">Завершено: ${escapeHtml(formatDateRu(item.completed_at))}</div>` : ''}
           ${item.source_url ? `<a href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener noreferrer" style="font-size:12.5px;">Открыть источник ↗</a>` : ''}
         </div>
       </div>
 
       ${progressText ? `
-        <div class="card" style="margin:0;padding:11px 12px;">
+        <div class="card" style="margin:0;padding:10px 12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
-            <span style="font-size:13px;font-weight:600;">Прогресс: ${escapeHtml(progressText)}</span>
+            <span style="font-size:13px;font-weight:600;">${escapeHtml(progressText)}</span>
             <button type="button" class="btn btn-secondary btn-sm" data-role="detail-plus-one">+1</button>
           </div>
-          ${item.progress_total > 0 ? `
-            <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          ` : ''}
-        </div>
-      ` : ''}
-
-      ${Array.isArray(item.tags) && item.tags.length > 0 ? `
-        <div class="list-tags">
-          ${item.tags.map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join('')}
+          ${item.progress_total > 0 ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
         </div>
       ` : ''}
 
       ${item.notes ? `<div class="detail-notes">${escapeHtml(item.notes)}</div>` : ''}
 
       <div style="display:flex;flex-wrap:wrap;gap:8px;">
-        ${item.status === 'planned' || item.status === 'on_hold' ? `
-          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-start">▶ Начать</button>
+        ${normStatus !== 'in_progress' ? `
+          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-start">▶ В процессе</button>
         ` : ''}
-        ${item.status !== 'completed' ? `
-          <button type="button" class="btn btn-primary btn-sm" data-role="detail-complete">✓ Потреблено</button>
-        ` : `
-          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-reconsume">🔁 Повтор +1</button>
-        `}
+        ${normStatus !== 'planned' ? `
+          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-plan">Запланировано</button>
+        ` : ''}
+        ${normStatus !== 'completed' ? `
+          <button type="button" class="btn btn-primary btn-sm" data-role="detail-complete">✓ Завершено</button>
+        ` : ''}
         ${item.cover_url && !inDrive && store.isConfigured() ? `
-          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-archive-cover">☁️ Сохранить обложку в Drive</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-archive-cover">В Drive</button>
         ` : ''}
       </div>
 
       <div class="modal-footer-actions">
         <button type="button" class="btn btn-danger" data-role="detail-delete">Удалить</button>
-        <button type="button" class="btn btn-primary" style="flex:1;" data-role="detail-edit">Редактировать</button>
+        <button type="button" class="btn btn-primary" style="flex:1;" data-role="detail-edit">Изменить</button>
       </div>
     </div>
   `;
@@ -713,11 +732,11 @@ export function openItemDetailModal(item) {
       const tot = Number(item.progress_total || 0);
       const updated = store.upsertItem({
         ...item,
-        status: item.status === 'planned' ? 'in_progress' : item.status,
+        status: normStatus === 'planned' ? 'in_progress' : item.status,
         progress_current: tot > 0 ? Math.min(nextCur, tot) : nextCur
       });
       telegram.haptic('selection');
-      if (tot > 0 && updated.progress_current >= tot && updated.status !== 'completed') {
+      if (tot > 0 && updated.progress_current >= tot && normalizeStatus(updated.status) !== 'completed') {
         openQuickCompleteModal(updated);
       } else {
         openItemDetailModal(updated);
@@ -730,7 +749,15 @@ export function openItemDetailModal(item) {
     startBtn.addEventListener('click', () => {
       const updated = store.upsertItem({ ...item, status: 'in_progress' });
       telegram.haptic('light');
-      showToast('Переведено в «В процессе»', 'info');
+      openItemDetailModal(updated);
+    });
+  }
+
+  const planBtn = body.querySelector('[data-role="detail-plan"]');
+  if (planBtn) {
+    planBtn.addEventListener('click', () => {
+      const updated = store.upsertItem({ ...item, status: 'planned' });
+      telegram.haptic('light');
       openItemDetailModal(updated);
     });
   }
@@ -740,25 +767,11 @@ export function openItemDetailModal(item) {
     compBtn.addEventListener('click', () => openQuickCompleteModal(item));
   }
 
-  const reBtn = body.querySelector('[data-role="detail-reconsume"]');
-  if (reBtn) {
-    reBtn.addEventListener('click', () => {
-      const updated = store.upsertItem({
-        ...item,
-        reconsume_count: Number(item.reconsume_count || 0) + 1,
-        completed_at: todayDateMoscow()
-      });
-      telegram.haptic('success');
-      showToast(`Счётчик повторов: ${updated.reconsume_count}`, 'success');
-      openItemDetailModal(updated);
-    });
-  }
-
   const archBtn = body.querySelector('[data-role="detail-archive-cover"]');
   if (archBtn) {
     archBtn.addEventListener('click', async () => {
       archBtn.disabled = true;
-      archBtn.textContent = '⏳ Сохраняю...';
+      archBtn.textContent = 'Сохраняю…';
       try {
         const res = await store.archiveCover({ url: item.cover_url, itemId: item.id });
         const updated = store.upsertItem({
@@ -767,12 +780,12 @@ export function openItemDetailModal(item) {
           drive_file_id: res.driveFileId
         });
         telegram.haptic('success');
-        showToast('Обложка сохранена на Google Диск', 'success');
+        showToast('Обложка в Drive', 'success');
         openItemDetailModal(updated);
       } catch (err) {
         archBtn.disabled = false;
-        archBtn.textContent = '☁️ Сохранить обложку в Drive';
-        showToast(err.message || 'Не удалось сохранить обложку', 'error');
+        archBtn.textContent = 'В Drive';
+        showToast((err && err.message) || 'Ошибка', 'error');
       }
     });
   }
@@ -782,11 +795,11 @@ export function openItemDetailModal(item) {
   });
 
   body.querySelector('[data-role="detail-delete"]').addEventListener('click', async () => {
-    const ok = await confirmAction(`Удалить «${item.title}» из списка?`);
+    const ok = await confirmAction(`Удалить «${item.title}»?`);
     if (!ok) return;
     store.deleteItem(item.id);
     telegram.haptic('warning');
-    showToast('Запись удалена', 'info');
+    showToast('Удалено', 'info');
     closeModal();
   });
 }

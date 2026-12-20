@@ -2,6 +2,7 @@ import { callApi, ApiError, isAuthErrorCode } from './api.js';
 import { telegram } from './telegram.js';
 import {
   DEFAULT_CATEGORIES,
+  getSubgenreMeta,
   generateId,
   isValidGasUrl,
   nowIsoMoscow,
@@ -13,13 +14,16 @@ const KEYS = {
   CACHE: 'ml_cache_v1',
   QUEUE: 'ml_queue_v1',
   FAILED: 'ml_failed_ops_v1',
-  PREFS: 'ml_ui_prefs_v1'
+  PREFS: 'ml_ui_prefs_v2'
 };
 
-const CLOUD_PREFS_KEY = 'medialist_ui_prefs';
+const CLOUD_PREFS_KEY = 'medialist_ui_prefs_v2';
 const VISIBILITY_DEBOUNCE_MS = 10000;
 const POLL_INTERVAL_MS = 60000;
 const MAX_BATCH_SIZE = 15;
+const VALID_TABS = new Set(['books', 'games', 'videos', 'settings']);
+const CONTENT_TABS = new Set(['books', 'games', 'videos']);
+const VALID_STATUSES = new Set(['in_progress', 'planned', 'completed']);
 
 function readJson(key, fallback) {
   try {
@@ -38,6 +42,23 @@ function writeJson(key, value) {
   }
 }
 
+function sanitizePrefs(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const activeTab = VALID_TABS.has(src.activeTab) ? src.activeTab : 'books';
+  const lastContentTab = CONTENT_TABS.has(src.lastContentTab)
+    ? src.lastContentTab
+    : (CONTENT_TABS.has(activeTab) ? activeTab : 'books');
+  return {
+    activeTab,
+    lastContentTab,
+    booksStatus: VALID_STATUSES.has(src.booksStatus) ? src.booksStatus : 'in_progress',
+    booksSubgenre: typeof src.booksSubgenre === 'string' ? src.booksSubgenre : 'all',
+    gamesStatus: VALID_STATUSES.has(src.gamesStatus) ? src.gamesStatus : 'in_progress',
+    videosStatus: VALID_STATUSES.has(src.videosStatus) ? src.videosStatus : 'in_progress',
+    videosSubgenre: typeof src.videosSubgenre === 'string' ? src.videosSubgenre : 'all'
+  };
+}
+
 class MediaStore {
   constructor() {
     this._listeners = new Set();
@@ -47,29 +68,17 @@ class MediaStore {
     this._pollTimer = null;
 
     this.config = readJson(KEYS.CONFIG, { url: '', token: '' });
-    const cached = readJson(KEYS.CACHE, { rev: 0, items: [], categories: DEFAULT_CATEGORIES });
+    const cached = readJson(KEYS.CACHE, { rev: 0, items: [] });
     this.rev = Number(cached.rev) || 0;
     this.items = Array.isArray(cached.items) ? cached.items : [];
-    this.categories = Array.isArray(cached.categories) && cached.categories.length > 0
-      ? cached.categories
-      : DEFAULT_CATEGORIES.slice();
+    this.categories = DEFAULT_CATEGORIES.slice();
 
     this.queue = readJson(KEYS.QUEUE, []);
     this.failedOps = readJson(KEYS.FAILED, []);
-
-    this.prefs = Object.assign({
-      activeTab: 'planned',
-      viewMode: 'grid',
-      plannedCategory: 'all',
-      plannedSort: 'priority',
-      plannedStatusFilter: 'all',
-      consumedCategory: 'all',
-      consumedSort: 'completed_desc',
-      consumedStatusFilter: 'completed',
-      selectedTag: ''
-    }, readJson(KEYS.PREFS, {}));
+    this.prefs = sanitizePrefs(readJson(KEYS.PREFS, {}));
 
     this.searchQuery = '';
+    this.searchOpen = false;
     this.syncStatus = 'idle'; // idle | cached | syncing | synced | offline | pending | error | auth_error
     this.lastError = null;
     this.lastErrorDetails = null;
@@ -81,9 +90,13 @@ class MediaStore {
     return () => this._listeners.delete(fn);
   }
 
-  emit() {
+  /**
+   * Scoped notifications prevent sync-status changes from re-rendering media lists & images.
+   * scope: 'all' | 'data' | 'prefs' | 'sync'
+   */
+  emit(scope = 'all') {
     for (const fn of this._listeners) {
-      try { fn(this); } catch (e) { console.error(e); }
+      try { fn(scope, this); } catch (e) { console.error(e); }
     }
   }
 
@@ -108,20 +121,42 @@ class MediaStore {
   }
 
   setPref(patch) {
-    this.prefs = Object.assign({}, this.prefs, patch);
+    const next = sanitizePrefs(Object.assign({}, this.prefs, patch));
+    if (patch && CONTENT_TABS.has(patch.activeTab)) {
+      next.lastContentTab = patch.activeTab;
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(this.prefs);
+    if (!changed) return;
+
+    this.prefs = next;
     writeJson(KEYS.PREFS, this.prefs);
-    // Sync only non-secret UI display preferences to Telegram CloudStorage
+
     telegram.cloudSet(CLOUD_PREFS_KEY, {
-      viewMode: this.prefs.viewMode,
-      plannedSort: this.prefs.plannedSort,
-      consumedSort: this.prefs.consumedSort
+      lastContentTab: this.prefs.lastContentTab,
+      booksStatus: this.prefs.booksStatus,
+      gamesStatus: this.prefs.gamesStatus,
+      videosStatus: this.prefs.videosStatus
     }).catch(() => {});
-    this.emit();
+
+    this.emit('prefs');
+  }
+
+  setSearchOpen(open) {
+    const nextOpen = Boolean(open);
+    const prevOpen = this.searchOpen;
+    const prevQuery = this.searchQuery;
+    this.searchOpen = nextOpen;
+    if (!nextOpen) this.searchQuery = '';
+    if (prevOpen !== this.searchOpen || prevQuery !== this.searchQuery) {
+      this.emit('prefs');
+    }
   }
 
   setSearchQuery(q) {
-    this.searchQuery = String(q || '');
-    this.emit();
+    const next = String(q || '');
+    if (next === this.searchQuery) return;
+    this.searchQuery = next;
+    this.emit('prefs');
   }
 
   isConfigured() {
@@ -146,7 +181,7 @@ class MediaStore {
     this._persistConfig();
     this.lastError = null;
     this.lastErrorDetails = null;
-    this.emit();
+    this.emit('all');
   }
 
   buildInviteLink() {
@@ -163,14 +198,10 @@ class MediaStore {
     return `${base}?api=${encodeURIComponent(this.config.url)}`;
   }
 
-  /**
-   * Safe onboarding from ?api=<GAS_URL> (BotFather, no token) and #setup=<base64> (PWA invite).
-   */
   applyOnboardingFromUrl() {
     let changed = false;
     let needsHistoryClean = false;
 
-    // 1. Check ?api= (strictly URL only, never read token from query string)
     try {
       const searchParams = new URLSearchParams(window.location.search);
       const apiParam = searchParams.get('api');
@@ -182,7 +213,6 @@ class MediaStore {
       }
     } catch (e) {}
 
-    // 2. Check #setup= (strictly in URL hash so secret token never hits HTTP servers)
     const rawHash = window.location.hash || '';
     const setupMatch = rawHash.match(/(?:^#|&)setup=([^&]+)/);
     if (setupMatch && setupMatch[1]) {
@@ -222,29 +252,32 @@ class MediaStore {
     // 2. Onboarding params (?api= / #setup=)
     this.applyOnboardingFromUrl();
 
-    // 3. Instant Boot from cache
+    // 3. Instant Boot from cache (single initial render!)
     this.syncStatus = this.items.length > 0 ? 'cached' : 'idle';
     if (!navigator.onLine) {
       this.syncStatus = 'offline';
     }
-    this.emit();
+    this.emit('all');
 
-    // 4. Soft-merge non-secret UI prefs from Telegram CloudStorage
+    // 4. Soft-merge non-secret UI prefs from Telegram CloudStorage (only emit if actually changed)
     if (telegram.canUseCloudStorage()) {
       telegram.cloudGet(CLOUD_PREFS_KEY).then((remotePrefs) => {
         if (remotePrefs && typeof remotePrefs === 'object') {
-          this.prefs = Object.assign({}, this.prefs, {
-            viewMode: remotePrefs.viewMode || this.prefs.viewMode,
-            plannedSort: remotePrefs.plannedSort || this.prefs.plannedSort,
-            consumedSort: remotePrefs.consumedSort || this.prefs.consumedSort
-          });
-          writeJson(KEYS.PREFS, this.prefs);
-          this.emit();
+          const merged = sanitizePrefs(Object.assign({}, this.prefs, {
+            booksStatus: remotePrefs.booksStatus || this.prefs.booksStatus,
+            gamesStatus: remotePrefs.gamesStatus || this.prefs.gamesStatus,
+            videosStatus: remotePrefs.videosStatus || this.prefs.videosStatus
+          }));
+          if (JSON.stringify(merged) !== JSON.stringify(this.prefs)) {
+            this.prefs = merged;
+            writeJson(KEYS.PREFS, this.prefs);
+            this.emit('prefs');
+          }
         }
       }).catch(() => {});
     }
 
-    // 5. Sync if configured
+    // 5. Sync if configured (status updates emit 'sync' only — zero image reloads)
     if (this.isConfigured()) {
       await this.flushQueue();
       await this.refresh({ force: false });
@@ -260,13 +293,13 @@ class MediaStore {
         this.flushQueue().then(() => this.refresh({ force: false }));
       } else {
         this.syncStatus = 'idle';
-        this.emit();
+        this.emit('sync');
       }
     });
 
     window.addEventListener('offline', () => {
       this.syncStatus = this.queue.length > 0 ? 'pending' : 'offline';
-      this.emit();
+      this.emit('sync');
     });
 
     document.addEventListener('visibilitychange', () => {
@@ -287,22 +320,7 @@ class MediaStore {
   }
 
   getCategoryById(id) {
-    return this.categories.find((c) => c.id === id) ||
-      this.categories.find((c) => c.id === 'other') ||
-      DEFAULT_CATEGORIES[DEFAULT_CATEGORIES.length - 1];
-  }
-
-  getAllTags() {
-    const counts = new Map();
-    for (const item of this.items) {
-      if (!Array.isArray(item.tags)) continue;
-      for (const t of item.tags) {
-        counts.set(t, (counts.get(t) || 0) + 1);
-      }
-    }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([tag, count]) => ({ tag, count }));
+    return getSubgenreMeta(id);
   }
 
   findDuplicate(title, excludeId = '') {
@@ -378,15 +396,6 @@ class MediaStore {
     this._enqueue('deleteItem', { id });
   }
 
-  saveCategories(nextCategories) {
-    this.categories = nextCategories.map((c, idx) => ({
-      ...c,
-      sort_order: idx + 1
-    }));
-    this._persistCache();
-    this._enqueue('saveCategories', { categories: this.categories });
-  }
-
   _enqueue(action, data) {
     this.queue.push({
       opId: generateId(),
@@ -396,7 +405,7 @@ class MediaStore {
     });
     this._persistQueue();
     this.syncStatus = navigator.onLine && this.isConfigured() ? 'syncing' : 'pending';
-    this.emit();
+    this.emit('data');
 
     if (this.isConfigured() && navigator.onLine) {
       this.flushQueue();
@@ -408,13 +417,16 @@ class MediaStore {
     if (!this.isConfigured()) return;
     if (!navigator.onLine) {
       this.syncStatus = 'pending';
-      this.emit();
+      this.emit('sync');
       return;
     }
 
+    const prevAuthErr = this.syncStatus === 'auth_error';
     this._flushing = true;
     this.syncStatus = 'syncing';
-    this.emit();
+    this.emit('sync');
+
+    let dataChanged = false;
 
     try {
       while (this.queue.length > 0) {
@@ -429,7 +441,9 @@ class MediaStore {
               data: op.data,
               timeoutMs: 25000
             });
-            this._applyServerMutationResult(op.action, res);
+            if (this._applyServerMutationResult(op.action, res)) {
+              dataChanged = true;
+            }
             this.queue.shift();
             this._persistQueue();
           } catch (err) {
@@ -457,14 +471,15 @@ class MediaStore {
               const r = resultMap.get(op.opId);
               if (!r) continue;
               if (r.ok) {
-                this._applyServerMutationResult(op.action, r.data);
+                if (this._applyServerMutationResult(op.action, r.data)) {
+                  dataChanged = true;
+                }
                 removeIds.add(op.opId);
               } else if (isAuthErrorCode(r.error)) {
                 this.syncStatus = 'auth_error';
                 this.lastError = r.error;
                 break;
               } else {
-                // Poison pill isolation: move failed permanent op out of queue
                 removeIds.add(op.opId);
                 this._recordFailedOp(op, r.error || 'VALIDATION_ERROR');
               }
@@ -490,26 +505,33 @@ class MediaStore {
       }
     } finally {
       this._flushing = false;
-      this.emit();
+      const authChanged = prevAuthErr !== (this.syncStatus === 'auth_error');
+      this.emit(dataChanged || authChanged ? 'data' : 'sync');
     }
   }
 
   _applyServerMutationResult(action, res) {
-    if (!res) return;
+    if (!res) return false;
     if (typeof res.rev === 'number') {
       this.rev = res.rev;
     }
-    // If GAS archived an external cover to Google Drive during upsertItem, update local item immediately
     if (action === 'upsertItem' && res.item && res.item.id) {
       const idx = this.items.findIndex((x) => x.id === res.item.id);
       if (idx >= 0) {
-        this.items[idx] = Object.assign({}, this.items[idx], {
-          cover_url: res.item.cover_url,
-          drive_file_id: res.item.drive_file_id
-        });
-        this._persistCache();
+        const cur = this.items[idx];
+        const nextUrl = res.item.cover_url || '';
+        const nextDriveId = res.item.drive_file_id || '';
+        if (cur.cover_url !== nextUrl || cur.drive_file_id !== nextDriveId) {
+          this.items[idx] = Object.assign({}, cur, {
+            cover_url: nextUrl,
+            drive_file_id: nextDriveId
+          });
+          this._persistCache();
+          return true;
+        }
       }
     }
+    return false;
   }
 
   _handleQueueFailure(err, singleOp) {
@@ -518,13 +540,12 @@ class MediaStore {
       this.lastErrorDetails = err.details;
       if (err.retryable) {
         this.syncStatus = navigator.onLine ? 'pending' : 'offline';
-        return true; // stop loop, preserve queue
+        return true;
       }
       if (err.isAuthError) {
         this.syncStatus = 'auth_error';
-        return true; // stop loop, preserve queue until re-auth
+        return true;
       }
-      // Permanent data error for single op -> isolate poison pill and continue
       if (singleOp) {
         this.queue.shift();
         this._persistQueue();
@@ -560,28 +581,31 @@ class MediaStore {
     }
     this._persistFailed();
     this._persistQueue();
-    this.emit();
+    this.emit('data');
     this.flushQueue();
   }
 
   clearFailedOps() {
     this.failedOps = [];
     this._persistFailed();
-    this.emit();
+    this.emit('data');
   }
 
   async refresh({ force = false } = {}) {
     if (this._refreshing || !this.isConfigured()) return;
     if (!navigator.onLine) {
       this.syncStatus = this.queue.length > 0 ? 'pending' : 'offline';
-      this.emit();
+      this.emit('sync');
       return;
     }
 
     this._refreshing = true;
+    const prevAuthErr = this.syncStatus === 'auth_error';
+    let dataChanged = false;
+
     if (this.queue.length === 0) {
       this.syncStatus = 'syncing';
-      this.emit();
+      this.emit('sync');
     }
 
     try {
@@ -596,13 +620,14 @@ class MediaStore {
       if (res && res.unchanged === true) {
         this.rev = Number(res.rev) || this.rev;
       } else if (res && Array.isArray(res.items)) {
-        // Avoid clobbering unsent local queue ops
         if (this.queue.length === 0) {
-          this.items = res.items;
-          if (Array.isArray(res.categories) && res.categories.length > 0) {
-            this.categories = res.categories;
-          }
+          const prevJson = JSON.stringify(this.items);
+          const nextJson = JSON.stringify(res.items);
           this.rev = Number(res.rev) || this.rev;
+          if (prevJson !== nextJson) {
+            this.items = res.items;
+            dataChanged = true;
+          }
           this._persistCache();
         }
       }
@@ -628,11 +653,12 @@ class MediaStore {
       }
     } finally {
       this._refreshing = false;
-      this.emit();
+      const authChanged = prevAuthErr !== (this.syncStatus === 'auth_error');
+      this.emit(dataChanged || authChanged ? 'data' : 'sync');
     }
   }
 
-  // ---- Direct Online Actions (Search, URL Resolve, Drive Cover Upload, Ping, Import) ----
+  // ---- Direct Online Actions ----
 
   async ping() {
     return callApi({
