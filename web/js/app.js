@@ -65,9 +65,24 @@ function updateSyncIndicator() {
 }
 
 let lastRenderedTab = '';
+let lastAppliedTabOrder = '';
+
+function applyTabOrder() {
+  const bottomNav = document.getElementById('bottom-nav');
+  if (!bottomNav) return;
+  const order = Array.isArray(store.prefs.tabOrder) ? store.prefs.tabOrder : ['books', 'games', 'videos'];
+  const sig = order.join(',');
+  if (sig === lastAppliedTabOrder) return;
+  lastAppliedTabOrder = sig;
+  for (const key of order) {
+    const btn = NAV_BTNS[key]?.();
+    if (btn) bottomNav.appendChild(btn);
+  }
+}
 
 function renderActiveView(scope = 'all') {
   updateSyncIndicator();
+  applyTabOrder();
 
   // Sync-only updates NEVER touch list DOM or reload images
   if (scope === 'sync') {
@@ -100,7 +115,14 @@ function renderActiveView(scope = 'all') {
   }
 
   const isSettings = activeTab === 'settings';
+  const viewToggle = document.getElementById('view-toggle');
+  const btnViewList = document.getElementById('btn-view-list');
+  const btnViewGrid = document.getElementById('btn-view-grid');
+
   if (fab) fab.classList.toggle('hidden', isSettings);
+  if (viewToggle) viewToggle.classList.toggle('hidden', isSettings);
+  if (btnViewList) btnViewList.classList.toggle('active', store.prefs.viewMode !== 'grid');
+  if (btnViewGrid) btnViewGrid.classList.toggle('active', store.prefs.viewMode === 'grid');
   if (searchBtn) {
     searchBtn.classList.toggle('hidden', isSettings);
     searchBtn.classList.toggle('active', !isSettings && store.searchOpen);
@@ -141,6 +163,19 @@ function bindShellEvents() {
         switchTab(store.prefs.lastContentTab || 'books');
       } else {
         switchTab('settings');
+      }
+    });
+  }
+
+  const viewToggle = document.getElementById('view-toggle');
+  if (viewToggle) {
+    viewToggle.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-view-mode]');
+      if (!btn) return;
+      const nextMode = btn.dataset.viewMode;
+      if (nextMode && nextMode !== store.prefs.viewMode) {
+        telegram.haptic('selection');
+        store.setPref({ viewMode: nextMode });
       }
     });
   }

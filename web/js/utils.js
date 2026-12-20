@@ -47,12 +47,14 @@ export const TYPE_ICONS_SVG = {
   videos: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="5" rx="3"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>`
 };
 
+export const STATUS_FILTER_ORDER = ['all', 'in_progress', 'planned', 'completed'];
 export const STATUS_ORDER = ['in_progress', 'planned', 'completed'];
 
 export const STATUS_LABELS = {
+  all: 'Все',
   in_progress: 'В процессе',
-  planned: 'Запланировано',
-  completed: 'Завершено'
+  planned: 'В планах',
+  completed: 'Завершил'
 };
 
 export const UNIT_LABELS = {

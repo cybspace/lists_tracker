@@ -3,6 +3,7 @@ import { telegram } from './telegram.js';
 import { showToast } from './modal.js';
 import { openItemEditor, openItemDetailModal, openQuickCompleteModal } from './ui-editor.js';
 import {
+  STATUS_FILTER_ORDER,
   STATUS_ORDER,
   STATUS_LABELS,
   getContentType,
@@ -75,7 +76,25 @@ function renderBannerHtml() {
   return '';
 }
 
-function buildOverlayHtml(item, cat, showSubBadge) {
+function getOrCreateImgSlot(imgSlotCache, item, cat, eager) {
+  const resolved = resolveCoverUrls(item);
+  const coverKey = `${resolved.primary}|${resolved.fallback}|${!resolved.primary ? (item.title + '|' + cat.id) : ''}`;
+  let entry = imgSlotCache.get(item.id);
+  if (!entry) {
+    const el = document.createElement('div');
+    el.className = 'cover-img-slot';
+    entry = { coverKey: '', el };
+    imgSlotCache.set(item.id, entry);
+  }
+  if (entry.coverKey !== coverKey) {
+    entry.el.innerHTML = renderCoverMarkup(item, cat, { eager });
+    bindCoverImageFallbacks(entry.el);
+    entry.coverKey = coverKey;
+  }
+  return entry.el;
+}
+
+function buildGridOverlayHtml(item, cat, showSubBadge) {
   const normStatus = normalizeStatus(item.status);
   const progText = normStatus === 'in_progress' ? formatProgress(item, cat) : '';
   const pct = getProgressPercent(item);
@@ -92,7 +111,7 @@ function buildOverlayHtml(item, cat, showSubBadge) {
   `;
 }
 
-function buildBodyHtml(item) {
+function buildGridBodyHtml(item) {
   const normStatus = normalizeStatus(item.status);
   let actions = '';
   if (normStatus === 'in_progress') {
@@ -117,45 +136,99 @@ function buildBodyHtml(item) {
   `;
 }
 
-function createOrUpdateCard(cardCache, item, showSubBadge, eager) {
+function buildListInfoHtml(item, cat, showSubBadge) {
+  const normStatus = normalizeStatus(item.status);
+  const progText = normStatus === 'in_progress' ? formatProgress(item, cat) : '';
+  const pct = getProgressPercent(item);
+  const metaParts = [
+    showSubBadge ? cat.label : '',
+    item.year || '',
+    progText
+  ].filter(Boolean);
+
+  return `
+    <div class="list-title">${escapeHtml(item.title)}</div>
+    ${metaParts.length > 0 ? `<div class="list-sub">${escapeHtml(metaParts.join(' · '))}</div>` : ''}
+    ${normStatus === 'in_progress' && item.progress_total > 0 ? `
+      <div class="progress-track list-progress"><div class="progress-fill" style="width:${pct}%"></div></div>
+    ` : ''}
+  `;
+}
+
+function buildListRightHtml(item) {
+  const normStatus = normalizeStatus(item.status);
+  let actions = '';
+  if (normStatus === 'in_progress') {
+    actions = `
+      <div class="list-actions-inline">
+        <button type="button" class="mini-btn primary list-mini-btn" data-action="plus" data-id="${escapeHtml(item.id)}">+1</button>
+        <button type="button" class="mini-btn success list-mini-btn" data-action="complete" data-id="${escapeHtml(item.id)}">✓</button>
+      </div>
+    `;
+  } else if (normStatus === 'planned') {
+    actions = `
+      <div class="list-actions-inline">
+        <button type="button" class="mini-btn list-mini-btn" data-action="start" data-id="${escapeHtml(item.id)}" title="Начать">▶</button>
+        <button type="button" class="mini-btn success list-mini-btn" data-action="complete" data-id="${escapeHtml(item.id)}" title="Завершил">✓</button>
+      </div>
+    `;
+  }
+
+  return `
+    ${item.rating ? `<span class="rating-chip">★ ${item.rating}</span>` : ''}
+    ${actions}
+  `;
+}
+
+function createOrUpdateItemNode(state, item, showSubBadge, eager, viewMode) {
   const subId = getSubgenreIdForCategory(item.category);
   const cat = getSubgenreMeta(subId);
-  const resolved = resolveCoverUrls(item);
-  const coverKey = `${resolved.primary}|${resolved.fallback}|${!resolved.primary ? (item.title + '|' + cat.id) : ''}`;
-  const overlaySig = `${showSubBadge ? cat.id : ''}|${item.rating || ''}|${item.status}|${item.progress_current || 0}|${item.progress_total || 0}|${item.progress_unit || ''}`;
-  const bodySig = `${item.title}|${item.status}`;
+  const imgSlotEl = getOrCreateImgSlot(state.imgSlotCache, item, cat, eager);
 
-  let card = cardCache.get(item.id);
-  if (!card) {
+  let card = state.cardCache.get(item.id);
+  const needsStructure = !card || card.dataset.viewMode !== viewMode;
+
+  if (needsStructure) {
     card = document.createElement('article');
-    card.className = 'poster-card';
     card.dataset.openId = item.id;
-    card.innerHTML = `
-      <div class="poster-media">
-        <div class="poster-img-slot" style="width:100%;height:100%;"></div>
-        <div class="poster-overlay-slot"></div>
-      </div>
-      <div class="poster-body"></div>
-    `;
-    cardCache.set(item.id, card);
+    card.dataset.viewMode = viewMode;
+    if (viewMode === 'grid') {
+      card.className = 'poster-card';
+      card.innerHTML = `
+        <div class="poster-media">
+          <div class="poster-overlay-slot"></div>
+        </div>
+        <div class="poster-body"></div>
+      `;
+      const media = card.querySelector('.poster-media');
+      media.insertBefore(imgSlotEl, media.firstChild);
+    } else {
+      card.className = 'list-row';
+      card.innerHTML = `
+        <div class="list-thumb"></div>
+        <div class="list-info"></div>
+        <div class="list-right"></div>
+      `;
+      card.querySelector('.list-thumb').appendChild(imgSlotEl);
+    }
+    state.cardCache.set(item.id, card);
+  } else {
+    const host = viewMode === 'grid' ? card.querySelector('.poster-media') : card.querySelector('.list-thumb');
+    if (host && imgSlotEl.parentNode !== host) {
+      host.insertBefore(imgSlotEl, host.firstChild);
+    }
   }
 
-  // Only touch <img> DOM when cover URL or drive_file_id actually changed!
-  if (card.dataset.coverKey !== coverKey) {
-    const imgSlot = card.querySelector('.poster-img-slot');
-    imgSlot.innerHTML = renderCoverMarkup(item, cat, { eager });
-    bindCoverImageFallbacks(imgSlot);
-    card.dataset.coverKey = coverKey;
-  }
-
-  if (card.dataset.overlaySig !== overlaySig) {
-    card.querySelector('.poster-overlay-slot').innerHTML = buildOverlayHtml(item, cat, showSubBadge);
-    card.dataset.overlaySig = overlaySig;
-  }
-
-  if (card.dataset.bodySig !== bodySig) {
-    card.querySelector('.poster-body').innerHTML = buildBodyHtml(item);
-    card.dataset.bodySig = bodySig;
+  const contentSig = `${showSubBadge ? cat.id : ''}|${item.title}|${item.year || ''}|${item.rating || ''}|${item.status}|${item.progress_current || 0}|${item.progress_total || 0}|${item.progress_unit || ''}`;
+  if (card.dataset.contentSig !== contentSig) {
+    if (viewMode === 'grid') {
+      card.querySelector('.poster-overlay-slot').innerHTML = buildGridOverlayHtml(item, cat, showSubBadge);
+      card.querySelector('.poster-body').innerHTML = buildGridBodyHtml(item);
+    } else {
+      card.querySelector('.list-info').innerHTML = buildListInfoHtml(item, cat, showSubBadge);
+      card.querySelector('.list-right').innerHTML = buildListRightHtml(item);
+    }
+    card.dataset.contentSig = contentSig;
   }
 
   return card;
@@ -175,19 +248,40 @@ function ensureTabShell(container, typeId, onGoSettings) {
         <input type="search" class="search-input" data-role="search-input" placeholder="Поиск..." />
         <button type="button" class="search-clear hidden" data-role="search-clear" aria-label="Очистить">✕</button>
       </div>
-      <div class="status-tabs" data-role="status-tabs">
-        ${STATUS_ORDER.map((st) => `
+      <div class="status-tabs status-tabs-4" data-role="status-tabs">
+        ${STATUS_FILTER_ORDER.map((st) => `
           <button type="button" class="status-tab" data-status="${st}">
             <span>${escapeHtml(STATUS_LABELS[st])}</span>
-            <span class="status-count" data-status-count="${st}">0</span>
           </button>
         `).join('')}
       </div>
       ${hasSubgenres ? `<div class="chips-row" data-role="subgenre-chips"></div>` : ''}
     </div>
-    <div class="poster-grid" data-role="grid"></div>
+    <div class="status-groups" data-role="groups-wrap">
+      ${STATUS_ORDER.map((st) => `
+        <div class="status-group hidden" data-group="${st}">
+          <div class="status-divider" data-divider="${st}">
+            <span class="status-divider-label">${escapeHtml(STATUS_LABELS[st])}</span>
+            <span class="status-divider-line" aria-hidden="true"></span>
+            <span class="status-divider-count" data-divider-count="${st}">0</span>
+          </div>
+          <div class="compact-list" data-group-items="${st}"></div>
+        </div>
+      `).join('')}
+    </div>
     <div class="empty-state hidden" data-role="empty"></div>
   `;
+
+  const groups = {};
+  for (const st of STATUS_ORDER) {
+    groups[st] = {
+      root: container.querySelector(`[data-group="${st}"]`),
+      divider: container.querySelector(`[data-divider="${st}"]`),
+      countEl: container.querySelector(`[data-divider-count="${st}"]`),
+      itemsEl: container.querySelector(`[data-group-items="${st}"]`),
+      lastOrderKey: ''
+    };
+  }
 
   state = {
     typeId,
@@ -198,18 +292,18 @@ function ensureTabShell(container, typeId, onGoSettings) {
     searchClear: container.querySelector('[data-role="search-clear"]'),
     statusTabs: container.querySelector('[data-role="status-tabs"]'),
     subgenreChips: container.querySelector('[data-role="subgenre-chips"]'),
-    grid: container.querySelector('[data-role="grid"]'),
+    groupsWrap: container.querySelector('[data-role="groups-wrap"]'),
+    groups,
     empty: container.querySelector('[data-role="empty"]'),
     cardCache: new Map(),
+    imgSlotCache: new Map(),
     lastBannerKey: '',
-    lastSubchipsKey: '',
-    lastGridOrderKey: ''
+    lastSubchipsKey: ''
   };
 
   const statusPrefKey = `${typeId}Status`;
   const subPrefKey = `${typeId}Subgenre`;
 
-  // Bind shell events ONCE
   state.searchInput.addEventListener('input', (e) => {
     store.setSearchQuery(e.target.value);
   });
@@ -248,10 +342,11 @@ function ensureTabShell(container, typeId, onGoSettings) {
     const emptyAdd = e.target.closest('[data-role="empty-add"]');
     if (emptyAdd) {
       telegram.haptic('light');
-      const activeStatus = store.prefs[statusPrefKey] || 'in_progress';
+      const rawStatus = store.prefs[statusPrefKey] || 'all';
+      const defaultStatus = rawStatus === 'all' ? 'planned' : rawStatus;
       const activeSub = hasSubgenres ? (store.prefs[subPrefKey] || 'all') : 'game';
       const initCat = activeSub !== 'all' ? activeSub : typeMeta.defaultSubgenre;
-      openItemEditor(null, activeStatus, initCat);
+      openItemEditor(null, defaultStatus, initCat);
       return;
     }
 
@@ -301,8 +396,9 @@ export function renderTypeListView(container, typeId, onGoSettings) {
 
   const statusPrefKey = `${typeId}Status`;
   const subPrefKey = `${typeId}Subgenre`;
-  const activeStatus = store.prefs[statusPrefKey] || 'in_progress';
+  const activeStatus = store.prefs[statusPrefKey] || 'all';
   const activeSub = state.hasSubgenres ? (store.prefs[subPrefKey] || 'all') : 'all';
+  const viewMode = store.prefs.viewMode === 'grid' ? 'grid' : 'list';
   const query = store.searchOpen ? (store.searchQuery || '') : '';
 
   // 1. Update status banner only if changed
@@ -322,38 +418,30 @@ export function renderTypeListView(container, typeId, onGoSettings) {
   // 3. Collect all items belonging to this content type
   const typeItems = store.items.filter((it) => getContentTypeForCategory(it.category) === typeId);
 
-  // Status counts (respecting active subgenre filter so numbers match the tab)
-  const statusCounts = { in_progress: 0, planned: 0, completed: 0 };
-  for (const it of typeItems) {
-    if (activeSub !== 'all' && getSubgenreIdForCategory(it.category) !== activeSub) continue;
-    const st = normalizeStatus(it.status);
-    statusCounts[st]++;
-  }
-
-  for (const st of STATUS_ORDER) {
+  for (const st of STATUS_FILTER_ORDER) {
     const btn = state.statusTabs.querySelector(`[data-status="${st}"]`);
     if (btn) btn.classList.toggle('active', st === activeStatus);
-    const cntEl = state.statusTabs.querySelector(`[data-status-count="${st}"]`);
-    if (cntEl) cntEl.textContent = statusCounts[st] > 0 ? String(statusCounts[st]) : '';
   }
 
   // 4. Subgenre quick-tap chips (books & videos only)
-  const statusItems = typeItems.filter((it) => normalizeStatus(it.status) === activeStatus);
+  const statusPool = activeStatus === 'all'
+    ? typeItems
+    : typeItems.filter((it) => normalizeStatus(it.status) === activeStatus);
 
   if (state.hasSubgenres && state.subgenreChips) {
     const subCounts = new Map();
-    for (const it of statusItems) {
+    for (const it of statusPool) {
       const sid = getSubgenreIdForCategory(it.category);
       subCounts.set(sid, (subCounts.get(sid) || 0) + 1);
     }
 
-    const chipsSig = `${activeSub}|${statusItems.length}|` +
+    const chipsSig = `${activeSub}|${statusPool.length}|` +
       typeMeta.subgenres.map((sid) => `${sid}:${subCounts.get(sid) || 0}`).join(',');
 
     if (state.lastSubchipsKey !== chipsSig) {
       state.subgenreChips.innerHTML = `
         <button type="button" class="chip ${activeSub === 'all' ? 'active' : ''}" data-sub="all">
-          Все${statusItems.length > 0 ? ` <span class="chip-count">${statusItems.length}</span>` : ''}
+          Все${statusPool.length > 0 ? ` <span class="chip-count">${statusPool.length}</span>` : ''}
         </button>
         ${typeMeta.subgenres.map((sid) => {
           const meta = getSubgenreMeta(sid);
@@ -369,59 +457,82 @@ export function renderTypeListView(container, typeId, onGoSettings) {
     }
   }
 
-  // 5. Filter + sort visible items
-  const filtered = sortItemsForStatus(
-    statusItems.filter((it) => {
-      if (activeSub !== 'all' && getSubgenreIdForCategory(it.category) !== activeSub) return false;
-      return matchesSearch(it, query);
-    }),
-    activeStatus
-  );
+  // 5. Filter by subgenre + search, then partition by status
+  const matched = statusPool.filter((it) => {
+    if (activeSub !== 'all' && getSubgenreIdForCategory(it.category) !== activeSub) return false;
+    return matchesSearch(it, query);
+  });
 
-  // Prune deleted items from cardCache
+  // Prune deleted items from caches
   const existingIds = new Set(typeItems.map((it) => it.id));
   for (const cachedId of state.cardCache.keys()) {
-    if (!existingIds.has(cachedId)) {
-      state.cardCache.delete(cachedId);
-    }
+    if (!existingIds.has(cachedId)) state.cardCache.delete(cachedId);
+  }
+  for (const cachedId of state.imgSlotCache.keys()) {
+    if (!existingIds.has(cachedId)) state.imgSlotCache.delete(cachedId);
   }
 
-  // 6. Reconcile grid DOM without recreating existing <img> nodes
-  if (filtered.length === 0) {
-    if (state.grid.childNodes.length > 0) {
-      state.grid.textContent = '';
-      state.lastGridOrderKey = '';
-    }
-    state.grid.classList.add('hidden');
+  // 6. Render persistent status groups (with horizontal dividers in 'all' mode)
+  const isAllMode = activeStatus === 'all';
+  const showSubBadge = state.hasSubgenres && activeSub === 'all';
+
+  if (matched.length === 0) {
+    state.groupsWrap.classList.add('hidden');
     state.empty.classList.remove('hidden');
+    const emptyText = query
+      ? 'Ничего не найдено'
+      : (isAllMode ? 'Список пока пуст' : `В разделе «${escapeHtml(STATUS_LABELS[activeStatus])}» пока пусто`);
     state.empty.innerHTML = `
-      <p>${query ? 'Ничего не найдено' : `В разделе «${escapeHtml(STATUS_LABELS[activeStatus])}» пока пусто`}</p>
+      <p>${emptyText}</p>
       ${!query ? `<button type="button" class="btn btn-primary btn-sm" data-role="empty-add">+ Добавить</button>` : ''}
     `;
     return;
   }
 
   state.empty.classList.add('hidden');
-  state.grid.classList.remove('hidden');
+  state.groupsWrap.classList.remove('hidden');
 
-  const showSubBadge = state.hasSubgenres && activeSub === 'all';
-  const nextNodes = filtered.map((item, idx) =>
-    createOrUpdateCard(state.cardCache, item, showSubBadge, idx < 6)
-  );
+  let eagerRemaining = 8;
 
-  const nextOrderKey = filtered.map((it) => it.id).join(',');
-  if (state.lastGridOrderKey !== nextOrderKey) {
-    // Reorder / attach existing nodes cleanly without innerHTML wipe
-    for (let i = 0; i < nextNodes.length; i++) {
-      const node = nextNodes[i];
-      const currentAtPos = state.grid.children[i];
-      if (currentAtPos !== node) {
-        state.grid.insertBefore(node, currentAtPos || null);
+  for (const st of STATUS_ORDER) {
+    const grp = state.groups[st];
+    const shouldConsider = isAllMode || activeStatus === st;
+    const grpItems = shouldConsider
+      ? sortItemsForStatus(matched.filter((it) => normalizeStatus(it.status) === st), st)
+      : [];
+
+    if (grpItems.length === 0) {
+      grp.root.classList.add('hidden');
+      continue;
+    }
+
+    grp.root.classList.remove('hidden');
+    grp.divider.classList.toggle('hidden', !isAllMode);
+    if (isAllMode) {
+      grp.countEl.textContent = String(grpItems.length);
+    }
+
+    grp.itemsEl.className = viewMode === 'grid' ? 'poster-grid' : 'compact-list';
+
+    const nextNodes = grpItems.map((item) => {
+      const eager = eagerRemaining > 0;
+      if (eager) eagerRemaining--;
+      return createOrUpdateItemNode(state, item, showSubBadge, eager, viewMode);
+    });
+
+    const nextOrderKey = `${viewMode}|` + grpItems.map((it) => it.id).join(',');
+    if (grp.lastOrderKey !== nextOrderKey) {
+      for (let i = 0; i < nextNodes.length; i++) {
+        const node = nextNodes[i];
+        const currentAtPos = grp.itemsEl.children[i];
+        if (currentAtPos !== node) {
+          grp.itemsEl.insertBefore(node, currentAtPos || null);
+        }
       }
+      while (grp.itemsEl.children.length > nextNodes.length) {
+        grp.itemsEl.removeChild(grp.itemsEl.lastChild);
+      }
+      grp.lastOrderKey = nextOrderKey;
     }
-    while (state.grid.children.length > nextNodes.length) {
-      state.grid.removeChild(state.grid.lastChild);
-    }
-    state.lastGridOrderKey = nextOrderKey;
   }
 }

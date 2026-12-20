@@ -2,6 +2,8 @@ import { store } from './store.js';
 import { telegram } from './telegram.js';
 import { showToast, confirmAction } from './modal.js';
 import {
+  TYPE_ICONS_SVG,
+  getContentType,
   escapeHtml,
   isValidGasUrl,
   todayDateMoscow,
@@ -26,8 +28,28 @@ export function renderSettingsView(container) {
   const tgUser = telegram.getUser();
   const inviteLink = !hasTgAuth ? store.buildInviteLink() : '';
   const botFatherUrl = store.buildBotFatherUrl();
+  const tabOrder = Array.isArray(store.prefs.tabOrder) ? store.prefs.tabOrder : ['books', 'games', 'videos'];
 
   container.innerHTML = `
+    <div class="card">
+      <h3>Порядок вкладок</h3>
+      <div class="tab-order-list" data-role="tab-order-list">
+        ${tabOrder.map((id, idx) => {
+          const meta = getContentType(id);
+          return `
+            <div class="tab-order-row">
+              <span class="tab-order-icon">${TYPE_ICONS_SVG[id] || ''}</span>
+              <span class="tab-order-label">${escapeHtml(meta.label)}</span>
+              <div class="tab-order-actions">
+                <button type="button" class="order-btn" data-move-tab="${escapeHtml(id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} aria-label="Выше">↑</button>
+                <button type="button" class="order-btn" data-move-tab="${escapeHtml(id)}" data-dir="1" ${idx === tabOrder.length - 1 ? 'disabled' : ''} aria-label="Ниже">↓</button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+
     <div class="card">
       <h3>Google Apps Script</h3>
       <div class="status-kv">
@@ -122,6 +144,20 @@ export function renderSettingsView(container) {
       </div>
     </div>
   `;
+
+  container.querySelector('[data-role="tab-order-list"]').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-move-tab]');
+    if (!btn || btn.disabled) return;
+    const id = btn.dataset.moveTab;
+    const dir = Number(btn.dataset.dir);
+    const cur = (store.prefs.tabOrder || ['books', 'games', 'videos']).slice();
+    const idx = cur.indexOf(id);
+    const nextIdx = idx + dir;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= cur.length) return;
+    [cur[idx], cur[nextIdx]] = [cur[nextIdx], cur[idx]];
+    telegram.haptic('selection');
+    store.setPref({ tabOrder: cur });
+  });
 
   container.querySelector('[data-role="config-form"]').addEventListener('submit', async (e) => {
     e.preventDefault();

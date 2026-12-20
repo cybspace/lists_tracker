@@ -1,4 +1,4 @@
-const CACHE_NAME = 'medialist-v3';
+const CACHE_NAME = 'medialist-v6';
 const COVER_CACHE_NAME = 'medialist-covers-v1';
 const NETWORK_TIMEOUT_MS = 2500;
 

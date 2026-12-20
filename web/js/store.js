@@ -23,7 +23,21 @@ const POLL_INTERVAL_MS = 60000;
 const MAX_BATCH_SIZE = 15;
 const VALID_TABS = new Set(['books', 'games', 'videos', 'settings']);
 const CONTENT_TABS = new Set(['books', 'games', 'videos']);
-const VALID_STATUSES = new Set(['in_progress', 'planned', 'completed']);
+const DEFAULT_TAB_ORDER = ['books', 'games', 'videos'];
+const VALID_STATUSES = new Set(['all', 'in_progress', 'planned', 'completed']);
+
+function sanitizeTabOrder(raw) {
+  const out = [];
+  if (Array.isArray(raw)) {
+    for (const id of raw) {
+      if (CONTENT_TABS.has(id) && !out.includes(id)) out.push(id);
+    }
+  }
+  for (const id of DEFAULT_TAB_ORDER) {
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
 
 function readJson(key, fallback) {
   try {
@@ -44,17 +58,20 @@ function writeJson(key, value) {
 
 function sanitizePrefs(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const activeTab = VALID_TABS.has(src.activeTab) ? src.activeTab : 'books';
+  const tabOrder = sanitizeTabOrder(src.tabOrder);
+  const activeTab = VALID_TABS.has(src.activeTab) ? src.activeTab : tabOrder[0];
   const lastContentTab = CONTENT_TABS.has(src.lastContentTab)
     ? src.lastContentTab
-    : (CONTENT_TABS.has(activeTab) ? activeTab : 'books');
+    : (CONTENT_TABS.has(activeTab) ? activeTab : tabOrder[0]);
   return {
     activeTab,
     lastContentTab,
-    booksStatus: VALID_STATUSES.has(src.booksStatus) ? src.booksStatus : 'in_progress',
+    tabOrder,
+    viewMode: src.viewMode === 'grid' ? 'grid' : 'list',
+    booksStatus: VALID_STATUSES.has(src.booksStatus) ? src.booksStatus : 'all',
     booksSubgenre: typeof src.booksSubgenre === 'string' ? src.booksSubgenre : 'all',
-    gamesStatus: VALID_STATUSES.has(src.gamesStatus) ? src.gamesStatus : 'in_progress',
-    videosStatus: VALID_STATUSES.has(src.videosStatus) ? src.videosStatus : 'in_progress',
+    gamesStatus: VALID_STATUSES.has(src.gamesStatus) ? src.gamesStatus : 'all',
+    videosStatus: VALID_STATUSES.has(src.videosStatus) ? src.videosStatus : 'all',
     videosSubgenre: typeof src.videosSubgenre === 'string' ? src.videosSubgenre : 'all'
   };
 }
@@ -132,6 +149,8 @@ class MediaStore {
     writeJson(KEYS.PREFS, this.prefs);
 
     telegram.cloudSet(CLOUD_PREFS_KEY, {
+      viewMode: this.prefs.viewMode,
+      tabOrder: this.prefs.tabOrder,
       lastContentTab: this.prefs.lastContentTab,
       booksStatus: this.prefs.booksStatus,
       gamesStatus: this.prefs.gamesStatus,
@@ -264,6 +283,8 @@ class MediaStore {
       telegram.cloudGet(CLOUD_PREFS_KEY).then((remotePrefs) => {
         if (remotePrefs && typeof remotePrefs === 'object') {
           const merged = sanitizePrefs(Object.assign({}, this.prefs, {
+            viewMode: remotePrefs.viewMode || this.prefs.viewMode,
+            tabOrder: remotePrefs.tabOrder || this.prefs.tabOrder,
             booksStatus: remotePrefs.booksStatus || this.prefs.booksStatus,
             gamesStatus: remotePrefs.gamesStatus || this.prefs.gamesStatus,
             videosStatus: remotePrefs.videosStatus || this.prefs.videosStatus

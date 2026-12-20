@@ -2,7 +2,6 @@ import { store } from './store.js';
 import { telegram } from './telegram.js';
 import { openModal, closeModal, showToast, confirmAction } from './modal.js';
 import {
-  CONTENT_TYPES,
   TYPE_ICONS_SVG,
   STATUS_ORDER,
   STATUS_LABELS,
@@ -32,9 +31,11 @@ import {
  * Step 1 of creation flow: pick one of the 3 content types (Книги, Игры, Видео).
  */
 export function openTypePickerModal() {
+  const order = Array.isArray(store.prefs.tabOrder) ? store.prefs.tabOrder : ['books', 'games', 'videos'];
+  const orderedTypes = order.map((id) => getContentType(id));
   const html = `
     <div class="type-picker-grid" data-role="type-picker">
-      ${CONTENT_TYPES.map((t) => `
+      ${orderedTypes.map((t) => `
         <button type="button" class="type-pick-card" data-pick-type="${escapeHtml(t.id)}">
           <span class="type-pick-icon">${TYPE_ICONS_SVG[t.id] || ''}</span>
           <span class="type-pick-info">
@@ -57,7 +58,8 @@ export function openTypePickerModal() {
     const typeMeta = getContentType(typeId);
     const statusPrefKey = `${typeId}Status`;
     const subPrefKey = `${typeId}Subgenre`;
-    const defaultStatus = store.prefs[statusPrefKey] || 'planned';
+    const rawStatus = store.prefs[statusPrefKey] || 'all';
+    const defaultStatus = rawStatus === 'all' ? 'planned' : rawStatus;
     const curSub = store.prefs[subPrefKey] || 'all';
     const initCat = typeMeta.subgenres.length > 0 && curSub !== 'all'
       ? curSub
@@ -573,10 +575,13 @@ export function openItemEditor(existingItem = null, defaultStatus = 'planned', d
     if (!isEdit) {
       const targetType = getContentTypeForCategory(formState.category);
       const targetMeta = getContentType(targetType);
+      const curStatusFilter = store.prefs[`${targetType}Status`] || 'all';
       const prefPatch = {
-        activeTab: targetType,
-        [`${targetType}Status`]: status
+        activeTab: targetType
       };
+      if (curStatusFilter !== 'all' && curStatusFilter !== status) {
+        prefPatch[`${targetType}Status`] = status;
+      }
       if (targetMeta.subgenres.length > 0) {
         const curSub = store.prefs[`${targetType}Subgenre`] || 'all';
         if (curSub !== 'all' && curSub !== formState.category) {
@@ -704,10 +709,10 @@ export function openItemDetailModal(item) {
           <button type="button" class="btn btn-secondary btn-sm" data-role="detail-start">▶ В процессе</button>
         ` : ''}
         ${normStatus !== 'planned' ? `
-          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-plan">Запланировано</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-role="detail-plan">В планах</button>
         ` : ''}
         ${normStatus !== 'completed' ? `
-          <button type="button" class="btn btn-primary btn-sm" data-role="detail-complete">✓ Завершено</button>
+          <button type="button" class="btn btn-primary btn-sm" data-role="detail-complete">✓ Завершил</button>
         ` : ''}
         ${item.cover_url && !inDrive && store.isConfigured() ? `
           <button type="button" class="btn btn-secondary btn-sm" data-role="detail-archive-cover">В Drive</button>
